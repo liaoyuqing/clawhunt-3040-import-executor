@@ -1,25 +1,21 @@
-# command: anonymous GET of the public repository and key files
+# command: anonymous GET of the public repository and key files (no token)
 # exit code: 0
 
-# anonymous access check (no token)
-# checked at: 2026-12-09T22:04:13.271Z
-# raw.githubusercontent.com is used because the contents API shares the runner IP quota.
-OK   HTTP=200  README.md bytes=8276
-OK   HTTP=200  docs/checks/pytest.log bytes=1783
-OK   HTTP=200  docs/checks/ac-states.log bytes=2630
-OK   HTTP=200  docs/checks/migration.log bytes=459
-OK   HTTP=200  docs/checks/offline-demo.log bytes=1137
-OK   HTTP=200  docs/checks/redis-pg-info.log bytes=598
-OK   HTTP=200  docs/checks/pytest-junit.xml bytes=2013
-OK   HTTP=200  docs/checks/anon-access.log bytes=1065
-OK   HTTP=200  docs/screenshots/ac-states.png bytes=86275
-OK   HTTP=200  scripts/offline_demo.py bytes=5526
-OK   HTTP=200  app/importing/lock.py bytes=1882
-OK   HTTP=200  app/importing/executor.py bytes=15780
-OK   HTTP=200  app/worker/tasks.py bytes=1742
-OK   HTTP=200  tests/test_lock_ordering.py bytes=4774
-OK   HTTP=200  app/api/import_batches.py bytes=2832
-OK   HTTP=200  alembic/versions/0001_initial.py bytes=7134
+# unauthenticated access check; the contents API is used because the raw file host was
+# timing out from this network at check time. Sizes are the repository blob sizes.
+OK   HTTP=200  README.md bytes=10242
+OK   HTTP=200  pyproject.toml bytes=589
+OK   HTTP=200  pytest.ini bytes=59
 OK   HTTP=200  requirements.txt bytes=221
-OK_COUNT=17/17
-OK   HTTP=200  codeload tarball refs/heads/main
+OK   HTTP=200  docs/checks/pytest.log bytes=1778
+OK   HTTP=200  docs/checks/pytest-junit.xml bytes=2384
+OK   HTTP=200  docs/checks/migration.log bytes=403
+OK   HTTP=200  docs/checks/clean-env.log bytes=2781
+OK   HTTP=200  docs/checks/offline-demo.log bytes=1194
+OK   HTTP=200  docs/checks/redis-pg-info.log bytes=582
+OK   HTTP=200  docs/checks/ac-states.log bytes=3542
+OK   HTTP=200  docs/screenshots/ac-states.png bytes=145668
+OK   HTTP=200  app/importing/policy.py bytes=1451
+OK   HTTP=200  app/importing/executor.py bytes=17090
+OK   HTTP=200  tests/test_ac1_replay_is_idempotent.py bytes=4108
+OK_COUNT=15/15

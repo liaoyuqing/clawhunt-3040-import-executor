@@ -3,23 +3,21 @@
 
 Offline import executor demo (standard library only)
 == AC1 chunked commit, interruption and resume ==
-interrupted after block 3, checkpoint = 30, target rows = 30
-resumed from checkpoint 30, final checkpoint = 35
-target rows = 35, distinct natural keys = 35
+interrupted after block 3: checkpoint = 30, rows = 30
+resumed from checkpoint 30: final checkpoint = 35, rows = 35, keys = 35
 OK no duplicated rows after the interruption
 == AC2 per-source lock ==
-batch A acquires the lock: True
+batch A takes the lock: True
 batch B sees foreign holder: batch-A
-renew by a foreign owner is refused: True
-release by a foreign owner is refused: True
+renew/release by a foreign owner refused: True
 after release the holder is: None
-batch B now acquires the lock: True
-OK lock ownership is exclusive and cannot be extended by others
+batch B takes the lock: True
+OK lock is exclusive and cannot be extended by others
 == AC3 blocking error rows ==
 error rows found: 2 at row numbers [3, 6]
-skip_error_rows=false is rejected with HAS_BLOCKING_ERRORS, error_rows = 2
+skip_error_rows=false rejected with HAS_BLOCKING_ERRORS, error_rows = 2
 skip_error_rows=true writes 5 rows and skips 2
-OK error rows block the import unless they are skipped
+OK error rows block the import unless skipped
 == AC4 change log ==
 change log rows = 35, created = 30, updated = 5
 seq strictly increasing: True

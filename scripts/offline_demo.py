@@ -7,8 +7,8 @@ import sys
 
 
 class BlockingErrors(Exception):
-    def __init__(self, error_rows):
-        self.error_rows = error_rows
+    def __init__(self, n):
+        self.error_rows = n
 
 
 class SourceLock:
@@ -24,9 +24,7 @@ class SourceLock:
         return True
 
     def renew(self, key, owner):
-        if self.state.get(key) != owner:
-            return False
-        return True
+        return self.state.get(key) == owner
 
     def holder(self, key):
         return self.state.get(key)
@@ -43,12 +41,12 @@ def take_lock(lock, key, owner):
     for _ in range(3):
         if lock.acquire(key, owner):
             return None
-        current = lock.holder(key)
-        if current is None:
+        cur = lock.holder(key)
+        if cur is None:
             continue
-        if current == owner and lock.renew(key, owner):
+        if cur == owner and lock.renew(key, owner):
             return None
-        return current or "unknown"
+        return cur or "unknown"
     return lock.holder(key) or "unknown"
 
 
@@ -64,10 +62,8 @@ def run_import(rows, target, log, checkpoint, block=10, interrupt_after=0):
                 counts["skipped"] += 1
                 continue
             key = row["natural_key"]
-            if key in target:
-                op, counts["updated"] = "update", counts["updated"] + 1
-            else:
-                op, counts["created"] = "insert", counts["created"] + 1
+            op = "update" if key in target else "insert"
+            counts["created" if op == "insert" else "updated"] += 1
             target[key] = dict(row)
             log.append({"op": op, "seq": len(log) + 1})
         checkpoint = end
@@ -77,48 +73,46 @@ def run_import(rows, target, log, checkpoint, block=10, interrupt_after=0):
     return dict(counts, checkpoint=checkpoint, interrupted=False)
 
 
-def make_rows(count, prefix="NK"):
-    return [{"row_no": i, "natural_key": prefix + "-" + str(i), "status": "ok"} for i in range(1, count + 1)]
+def rows_of(n, prefix="NK"):
+    return [{"row_no": i, "natural_key": prefix + "-" + str(i), "status": "ok"}
+            for i in range(1, n + 1)]
 
 
 def main():
     print("Offline import executor demo (standard library only)")
     print("== AC1 chunked commit, interruption and resume ==")
-    rows = make_rows(35)
+    rows, log = rows_of(35), []
     target = {"NK-" + str(i): {"natural_key": "NK-" + str(i)} for i in range(1, 6)}
-    log = []
     first = run_import(rows, target, log, 0, 10, 3)
-    print("interrupted after block 3, checkpoint = %d, target rows = %d" % (first["checkpoint"], len(target)))
+    print("interrupted after block 3: checkpoint = %d, rows = %d" % (first["checkpoint"], len(target)))
     second = run_import(rows, target, log, first["checkpoint"], 10)
-    print("resumed from checkpoint %d, final checkpoint = %d" % (first["checkpoint"], second["checkpoint"]))
-    print("target rows = %d, distinct natural keys = %d" % (len(target), len(set(target))))
+    print("resumed from checkpoint %d: final checkpoint = %d, rows = %d, keys = %d" % (first["checkpoint"], second["checkpoint"], len(target), len(set(target))))
     assert first["interrupted"] and first["checkpoint"] == 30 and len(target) == 35 == len(set(target))
     print("OK no duplicated rows after the interruption")
     print("== AC2 per-source lock ==")
     lock, key = SourceLock(), "org-demo:member_space"
-    print("batch A acquires the lock:", take_lock(lock, key, "batch-A") is None)
+    print("batch A takes the lock:", take_lock(lock, key, "batch-A") is None)
     print("batch B sees foreign holder:", take_lock(lock, key, "batch-B"))
-    print("renew by a foreign owner is refused:", lock.renew(key, "batch-B") is False)
-    print("release by a foreign owner is refused:", lock.release(key, "batch-B") is False)
+    print("renew/release by a foreign owner refused:", lock.renew(key, "batch-B") is False and lock.release(key, "batch-B") is False)
     lock.release(key, "batch-A")
     print("after release the holder is:", lock.holder(key))
-    print("batch B now acquires the lock:", take_lock(lock, key, "batch-B") is None)
+    print("batch B takes the lock:", take_lock(lock, key, "batch-B") is None)
     assert lock.holder(key) == "batch-B"
-    print("OK lock ownership is exclusive and cannot be extended by others")
+    print("OK lock is exclusive and cannot be extended by others")
     print("== AC3 blocking error rows ==")
-    rows = make_rows(7, "NK-E")
+    rows = rows_of(7, "NK-E")
     rows[2]["status"] = rows[5]["status"] = "error"
     errors = [r for r in rows if r["status"] == "error"]
-    print("error rows found:", len(errors), "at row numbers", [r["row_no"] for r in errors])
+    print("error rows found: %d at row numbers %s" % (len(errors), [r["row_no"] for r in errors]))
     try:
         raise BlockingErrors(len(errors))
     except BlockingErrors as exc:
-        print("skip_error_rows=false is rejected with HAS_BLOCKING_ERRORS, error_rows =", exc.error_rows)
+        print("skip_error_rows=false rejected with HAS_BLOCKING_ERRORS, error_rows =", exc.error_rows)
     target2, log2 = {}, []
     outcome = run_import(rows, target2, log2, 0, 10)
     print("skip_error_rows=true writes %d rows and skips %d" % (len(target2), outcome["skipped"]))
     assert len(target2) == 5 and outcome["skipped"] == 2
-    print("OK error rows block the import unless they are skipped")
+    print("OK error rows block the import unless skipped")
     print("== AC4 change log ==")
     created = sum(1 for e in log if e["op"] == "insert")
     updated = sum(1 for e in log if e["op"] == "update")

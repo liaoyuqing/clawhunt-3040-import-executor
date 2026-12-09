@@ -38,6 +38,8 @@ STATUS_COMMITTED = "committed"
 STATUS_PARTIALLY_FAILED = "partially_failed"
 ROW_OK = "ok"
 ROW_ERROR = "error"
+LOCK_ACQUIRE_ATTEMPTS = 3
+LOCK_UNKNOWN_HOLDER = "unknown"
 
 
 class BatchNotFound(Exception):
@@ -144,15 +146,31 @@ def recompute_fingerprint(batch: ImportBatch, rows: List[ImportSourceRow]) -> st
 
 
 def acquire_source_lock(client, batch: ImportBatch, settings: Settings) -> Optional[str]:
-    """Take the per-source lock.  Returns the foreign holder id when rejected."""
+    """Take the per-source lock.
 
-    if acquire(client, batch.org_id, batch.source_type, str(batch.id), settings.lock_ttl_seconds):
-        return None
-    current = holder(client, batch.org_id, batch.source_type)
-    if current is not None and current == str(batch.id):
-        renew(client, batch.org_id, batch.source_type, settings.lock_ttl_seconds)
-        return None
-    return current
+    Returns None when this batch owns the lock.  When the lock is held by
+    another batch the foreign holder id is returned, so the caller can raise
+    ImportLocked.  The NX attempt can lose a race against a release, so the
+    holder is re-read with a bounded retry: the lock is never reported as
+    acquired unless this batch really owns it.
+    """
+
+    own_id = str(batch.id)
+    for _ in range(LOCK_ACQUIRE_ATTEMPTS):
+        if acquire(client, batch.org_id, batch.source_type, own_id, settings.lock_ttl_seconds):
+            return None
+        current = holder(client, batch.org_id, batch.source_type)
+        if current is None:
+            # The previous holder released between the NX attempt and the read.
+            # Retry instead of assuming we own the lock.
+            continue
+        if current == own_id:
+            if renew(client, batch.org_id, batch.source_type, own_id, settings.lock_ttl_seconds):
+                return None
+            # Someone took the lock over in the meantime: report that holder.
+            return holder(client, batch.org_id, batch.source_type) or LOCK_UNKNOWN_HOLDER
+        return current
+    return holder(client, batch.org_id, batch.source_type) or LOCK_UNKNOWN_HOLDER
 
 
 def prepare_commit(
@@ -162,21 +180,31 @@ def prepare_commit(
     redis_client,
     settings: Settings,
 ) -> ImportBatch:
-    """Validate eligibility, take the source lock and mark the batch committing."""
+    """Take the source lock, validate eligibility and mark the batch committing.
+
+    The lock is taken before any validation so that a batch of the same source
+    is rejected with ImportLocked even when it would otherwise fail validation.
+    A validation failure releases the lock this call took, so a rejected batch
+    never blocks the source.
+    """
 
     batch = load_batch(session, batch_id)
-    if batch.status not in (STATUS_DRY_RUN_READY, STATUS_COMMITTING):
-        raise ImportNotReady(batch.status)
-    rows = fetch_source_rows(session, batch.id)
-    expected = recompute_fingerprint(batch, rows)
-    if (batch.fingerprint or "") != expected:
-        raise FingerprintChanged("recomputed fingerprint does not match the dry run")
-    error_rows = count_error_rows(rows)
-    if not skip_error_rows and error_rows > 0:
-        raise BlockingErrors(error_rows, error_sample(rows))
     foreign = acquire_source_lock(redis_client, batch, settings)
     if foreign is not None:
         raise ImportLocked(foreign, lock_ttl(redis_client, batch.org_id, batch.source_type))
+    try:
+        if batch.status not in (STATUS_DRY_RUN_READY, STATUS_COMMITTING):
+            raise ImportNotReady(batch.status)
+        rows = fetch_source_rows(session, batch.id)
+        expected = recompute_fingerprint(batch, rows)
+        if (batch.fingerprint or "") != expected:
+            raise FingerprintChanged("recomputed fingerprint does not match the dry run")
+        error_rows = count_error_rows(rows)
+        if not skip_error_rows and error_rows > 0:
+            raise BlockingErrors(error_rows, error_sample(rows))
+    except Exception:
+        release(redis_client, batch.org_id, batch.source_type, str(batch.id))
+        raise
     if batch.status == STATUS_COMMITTING:
         # Resume of an interrupted run for the same batch: keep the checkpoint.
         session.commit()
@@ -346,7 +374,7 @@ def run_import(
             updated_count += block.updated
             skipped_rows += block.skipped
             write_progress(redis_client, str(batch.id), end, total)
-            renew(redis_client, batch.org_id, batch.source_type, settings.lock_ttl_seconds)
+            renew(redis_client, batch.org_id, batch.source_type, str(batch.id), settings.lock_ttl_seconds)
             if crash_after_blocks and blocks_committed == crash_after_blocks:
                 raise ProcessCrash(
                     "simulated kill after block "

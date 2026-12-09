@@ -3,18 +3,19 @@
 
 ============================= test session starts =============================
 platform win32 -- Python 3.11.16, pytest-8.4.2, pluggy-1.7.0
-rootdir: E:\AI�ӵ�\ClawHunt-4\delivery\work\3040\repo
+rootdir: E:\AI�ӵ�\Clawhunt-4\delivery\work\3040\repo
 configfile: pytest.ini
 testpaths: tests
 plugins: anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-collected 12 items
+collected 16 items
 
-tests\test_ac1_checkpoint_resume.py .                                    [  8%]
-tests\test_ac2_source_lock.py .                                          [ 16%]
-tests\test_ac3_blocking_errors.py .                                      [ 25%]
-tests\test_ac4_change_log.py .                                           [ 33%]
-tests\test_api_commit.py .....                                           [ 75%]
+tests\test_ac1_checkpoint_resume.py .                                    [  6%]
+tests\test_ac2_source_lock.py .                                          [ 12%]
+tests\test_ac3_blocking_errors.py .                                      [ 18%]
+tests\test_ac4_change_log.py .                                           [ 25%]
+tests\test_api_commit.py .....                                           [ 56%]
+tests\test_lock_ordering.py ....                                         [ 81%]
 tests\test_security_negative.py ...                                      [100%]
 
 ============================== warnings summary ===============================
@@ -23,5 +24,5 @@ tests\test_security_negative.py ...                                      [100%]
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-- generated xml file: E:\AI�ӵ�\ClawHunt-4\delivery\work\3040\repo\docs\checks\pytest-junit.xml -
-======================= 12 passed, 1 warning in 34.05s ========================
+- generated xml file: E:\AI�ӵ�\Clawhunt-4\delivery\work\3040\repo\docs\checks\pytest-junit.xml -
+======================= 16 passed, 1 warning in 45.28s ========================

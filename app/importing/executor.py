@@ -1,0 +1,401 @@
+"""Formal import executor: chunked commits, checkpoint resume, source lock.
+
+Design notes
+-----------
+* Every chunk is committed as one PostgreSQL transaction that also bumps
+  import_batch.last_committed_row_no.  The checkpoint can therefore never
+  claim rows that were not committed, and a crash mid-chunk rolls the whole
+  chunk back together with the checkpoint.
+* After each commit the Redis progress hash and the source-lock TTL are
+  refreshed.  Redis is best-effort bookkeeping; the PostgreSQL checkpoint is
+  the source of truth for resume.
+* Every business-table write appends one import_change_log row with an op,
+  before/after snapshots and a strictly increasing seq taken from a
+  PostgreSQL sequence.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import func, select, update as sa_update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.importing.fingerprint import compute_fingerprint, compute_rows_digest
+from app.importing.lock import acquire, holder, release, renew, ttl as lock_ttl
+from app.importing.progress import read as read_progress, write as write_progress
+from app.models import ImportBatch, ImportChangeLog, ImportSourceRow, MemberSpaceBusiness
+
+logger = logging.getLogger("import.executor")
+
+STATUS_DRY_RUN_READY = "dry_run_ready"
+STATUS_COMMITTING = "committing"
+STATUS_COMMITTED = "committed"
+STATUS_PARTIALLY_FAILED = "partially_failed"
+ROW_OK = "ok"
+ROW_ERROR = "error"
+
+
+class BatchNotFound(Exception):
+    """Raised when the requested batch id does not exist."""
+
+
+class ImportNotReady(Exception):
+    """Raised when the batch status cannot enter the formal import."""
+    def __init__(self, status: str) -> None:
+        self.status = status
+        super().__init__("batch status is " + status)
+
+
+class FingerprintChanged(Exception):
+    """Raised when the recomputed dry-run fingerprint does not match."""
+
+
+class BlockingErrors(Exception):
+    """Raised when error rows exist and skip_error_rows is false."""
+    def __init__(self, error_rows: int, sample: List[Dict[str, Any]]) -> None:
+        self.error_rows = error_rows
+        self.sample = sample
+        super().__init__("batch has blocking error rows")
+
+
+class ImportLocked(Exception):
+    """Raised when another batch holds the source lock."""
+    def __init__(self, current_holder: str, remaining_ttl: int) -> None:
+        self.current_holder = current_holder
+        self.remaining_ttl = remaining_ttl
+        super().__init__("another batch is committing for this source")
+
+
+class ProcessCrash(Exception):
+    """Simulates the process being killed right after a chunk commit.
+
+    It is a normal exception so the surrounding session scope rolls back
+    cleanly, but it is deliberately re-raised before any chunk-failure
+    bookkeeping happens, which is what makes it a faithful crash model.
+    """
+
+
+@dataclass
+class BlockResult:
+    block_start: int
+    block_end: int
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+
+
+@dataclass
+class ImportOutcome:
+    batch_id: str
+    status: str
+    total_rows: int
+    processed_rows: int
+    created_count: int
+    updated_count: int
+    skipped_rows: int
+    blocks_committed: int
+    checkpoint: int
+    failure_blocks: List[Dict[str, Any]] = field(default_factory=list)
+    progress: Dict[str, Any] = field(default_factory=dict)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def load_batch(session: Session, batch_id) -> ImportBatch:
+    batch = session.get(ImportBatch, batch_id)
+    if batch is None:
+        raise BatchNotFound("batch " + str(batch_id) + " not found")
+    return batch
+
+
+def fetch_source_rows(session: Session, batch_id) -> List[ImportSourceRow]:
+    stmt = (
+        select(ImportSourceRow)
+        .where(ImportSourceRow.batch_id == batch_id)
+        .order_by(ImportSourceRow.row_no)
+    )
+    return list(session.scalars(stmt))
+
+
+def count_error_rows(rows: List[ImportSourceRow]) -> int:
+    return sum(1 for row in rows if row.row_status == ROW_ERROR)
+
+
+def error_sample(rows: List[ImportSourceRow], limit: int = 5) -> List[Dict[str, Any]]:
+    sample: List[Dict[str, Any]] = []
+    for row in rows:
+        if row.row_status == ROW_ERROR and len(sample) < limit:
+            sample.append(
+                {"row_no": row.row_no, "field": row.error_field, "message": row.error_message}
+            )
+    return sample
+
+
+def recompute_fingerprint(batch: ImportBatch, rows: List[ImportSourceRow]) -> str:
+    digest = compute_rows_digest([row.payload or {} for row in rows])
+    return compute_fingerprint(digest, batch.schema_version, batch.parser_version)
+
+
+def acquire_source_lock(client, batch: ImportBatch, settings: Settings) -> Optional[str]:
+    """Take the per-source lock.  Returns the foreign holder id when rejected."""
+
+    if acquire(client, batch.org_id, batch.source_type, str(batch.id), settings.lock_ttl_seconds):
+        return None
+    current = holder(client, batch.org_id, batch.source_type)
+    if current is not None and current == str(batch.id):
+        renew(client, batch.org_id, batch.source_type, settings.lock_ttl_seconds)
+        return None
+    return current
+
+
+def prepare_commit(
+    session: Session,
+    batch_id,
+    skip_error_rows: bool,
+    redis_client,
+    settings: Settings,
+) -> ImportBatch:
+    """Validate eligibility, take the source lock and mark the batch committing."""
+
+    batch = load_batch(session, batch_id)
+    if batch.status not in (STATUS_DRY_RUN_READY, STATUS_COMMITTING):
+        raise ImportNotReady(batch.status)
+    rows = fetch_source_rows(session, batch.id)
+    expected = recompute_fingerprint(batch, rows)
+    if (batch.fingerprint or "") != expected:
+        raise FingerprintChanged("recomputed fingerprint does not match the dry run")
+    error_rows = count_error_rows(rows)
+    if not skip_error_rows and error_rows > 0:
+        raise BlockingErrors(error_rows, error_sample(rows))
+    foreign = acquire_source_lock(redis_client, batch, settings)
+    if foreign is not None:
+        raise ImportLocked(foreign, lock_ttl(redis_client, batch.org_id, batch.source_type))
+    if batch.status == STATUS_COMMITTING:
+        # Resume of an interrupted run for the same batch: keep the checkpoint.
+        session.commit()
+        return batch
+    batch.status = STATUS_COMMITTING
+    batch.committed_by = settings.committed_by
+    batch.commit_started_at = utcnow()
+    session.commit()
+    return batch
+
+
+def _business_values(batch: ImportBatch, payload: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "org_id": batch.org_id,
+        "site_id": str(payload.get("site_id", batch.site_id or "")),
+        "natural_key": str(payload.get("natural_key", "")),
+        "name": str(payload.get("name", "")),
+        "category": str(payload.get("category", "")),
+        "amount_cents": int(payload.get("amount_cents", 0) or 0),
+        "external_ref": payload.get("external_ref"),
+    }
+
+
+def _next_seq(session: Session) -> int:
+    return int(session.scalar(select(func.nextval("imp3040.import_change_log_seq"))) or 0)
+
+
+def _apply_business_row(
+    session: Session,
+    batch: ImportBatch,
+    row: ImportSourceRow,
+    settings: Settings,
+    block: BlockResult,
+) -> None:
+    payload = dict(row.payload or {})
+    values = _business_values(batch, payload)
+    natural_key = values["natural_key"]
+    existing_id = session.scalar(
+        select(MemberSpaceBusiness.id).where(
+            MemberSpaceBusiness.org_id == batch.org_id,
+            MemberSpaceBusiness.natural_key == natural_key,
+        )
+    )
+    if existing_id is None:
+        op = "insert"
+        before: Optional[Dict[str, Any]] = None
+        after = dict(values)
+        session.execute(
+            pg_insert(MemberSpaceBusiness)
+            .values(**values, created_by=settings.committed_by)
+            .on_conflict_do_update(
+                index_elements=[MemberSpaceBusiness.org_id, MemberSpaceBusiness.natural_key],
+                set_={
+                    "site_id": values["site_id"],
+                    "name": values["name"],
+                    "category": values["category"],
+                    "amount_cents": values["amount_cents"],
+                    "external_ref": values["external_ref"],
+                },
+            )
+        )
+        block.created += 1
+    else:
+        existing = session.get(MemberSpaceBusiness, existing_id)
+        op = "update"
+        before = {
+            "natural_key": existing.natural_key,
+            "name": existing.name,
+            "category": existing.category,
+            "amount_cents": existing.amount_cents,
+            "external_ref": existing.external_ref,
+        }
+        after = dict(values)
+        session.execute(
+            sa_update(MemberSpaceBusiness)
+            .where(MemberSpaceBusiness.id == existing_id)
+            .values(
+                site_id=values["site_id"],
+                name=values["name"],
+                category=values["category"],
+                amount_cents=values["amount_cents"],
+                external_ref=values["external_ref"],
+            )
+        )
+        block.updated += 1
+    session.add(
+        ImportChangeLog(
+            batch_id=batch.id,
+            row_no=row.row_no,
+            op=op,
+            before_snapshot=before,
+            after_snapshot=after,
+            seq=_next_seq(session),
+        )
+    )
+
+
+def commit_chunk(
+    session: Session,
+    batch: ImportBatch,
+    rows: List[ImportSourceRow],
+    skip_error_rows: bool,
+    settings: Settings,
+    block: BlockResult,
+) -> None:
+    """Write one chunk and its checkpoint in a single PostgreSQL transaction."""
+
+    for row in rows:
+        if row.row_status == ROW_ERROR:
+            if skip_error_rows:
+                block.skipped += 1
+                continue
+            raise BlockingErrors(1, error_sample([row]))
+        _apply_business_row(session, batch, row, settings, block)
+    session.flush()
+    batch.last_committed_row_no = block.block_end
+    batch.skipped_rows = (batch.skipped_rows or 0) + block.skipped
+    session.commit()
+
+
+def finalise(
+    session: Session,
+    batch: ImportBatch,
+    settings: Settings,
+    status: str,
+    failure_blocks: List[Dict[str, Any]],
+) -> None:
+    batch.status = status
+    batch.committed_at = utcnow()
+    batch.rollback_deadline = batch.committed_at + timedelta(days=settings.rollback_days)
+    batch.failure_blocks = failure_blocks
+    session.commit()
+
+
+def run_import(
+    session: Session,
+    batch: ImportBatch,
+    skip_error_rows: bool,
+    redis_client,
+    settings: Settings,
+    crash_after_blocks: int = 0,
+) -> ImportOutcome:
+    """Replay the batch in chunks, resuming from the stored checkpoint."""
+
+    rows = fetch_source_rows(session, batch.id)
+    total = len(rows)
+    by_no = {row.row_no: row for row in rows}
+    chunk_size = max(1, settings.chunk_size)
+    checkpoint = min(batch.last_committed_row_no or 0, total)
+    start = checkpoint + 1
+    failure_blocks: List[Dict[str, Any]] = []
+    blocks_committed = 0
+    created_count = 0
+    updated_count = 0
+    skipped_rows = 0
+    block = BlockResult(block_start=start, block_end=start)
+    try:
+        while start <= total:
+            end = min(start + chunk_size - 1, total)
+            block = BlockResult(block_start=start, block_end=end)
+            commit_chunk(
+                session, batch, [by_no[n] for n in range(start, end + 1)],
+                skip_error_rows, settings, block,
+            )
+            blocks_committed += 1
+            created_count += block.created
+            updated_count += block.updated
+            skipped_rows += block.skipped
+            write_progress(redis_client, str(batch.id), end, total)
+            renew(redis_client, batch.org_id, batch.source_type, settings.lock_ttl_seconds)
+            if crash_after_blocks and blocks_committed == crash_after_blocks:
+                raise ProcessCrash(
+                    "simulated kill after block "
+                    + str(blocks_committed)
+                    + " (rows "
+                    + str(block.block_start)
+                    + "-"
+                    + str(block.block_end)
+                    + ")"
+                )
+            start = end + 1
+    except ProcessCrash:
+        raise
+    except Exception as exc:
+        failure_blocks.append(
+            {
+                "block_start": block.block_start,
+                "block_end": block.block_end,
+                "error_type": type(exc).__name__,
+                "message": str(exc)[: settings.max_failure_message_len],
+            }
+        )
+        finalise(session, batch, settings, STATUS_PARTIALLY_FAILED, failure_blocks)
+        release(redis_client, batch.org_id, batch.source_type, str(batch.id))
+        return ImportOutcome(
+            batch_id=str(batch.id),
+            status=STATUS_PARTIALLY_FAILED,
+            total_rows=total,
+            processed_rows=checkpoint,
+            created_count=created_count,
+            updated_count=updated_count,
+            skipped_rows=skipped_rows,
+            blocks_committed=blocks_committed,
+            checkpoint=batch.last_committed_row_no or 0,
+            failure_blocks=failure_blocks,
+            progress=read_progress(redis_client, str(batch.id)),
+        )
+    finalise(session, batch, settings, STATUS_COMMITTED, [])
+    release(redis_client, batch.org_id, batch.source_type, str(batch.id))
+    return ImportOutcome(
+        batch_id=str(batch.id),
+        status=STATUS_COMMITTED,
+        total_rows=total,
+        processed_rows=total,
+        created_count=created_count,
+        updated_count=updated_count,
+        skipped_rows=skipped_rows,
+        blocks_committed=blocks_committed,
+        checkpoint=batch.last_committed_row_no or 0,
+        failure_blocks=[],
+        progress=read_progress(redis_client, str(batch.id)),
+    )

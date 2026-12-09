@@ -1,9 +1,22 @@
 """Offline demo of the formal import executor (standard library only).
 
 No third-party package, no database, no Redis: the four acceptance
-semantics run over in-memory structures.  Run: python scripts/offline_demo.py
+semantics run over in-memory structures.  The chunk plan, the error-row
+decisions and the checkpoint rule are imported from app.importing.policy --
+the same module the executor calls -- so this demo exercises shipped code
+rather than a rewritten twin.  Run: python scripts/offline_demo.py
 """
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.importing.policy import (
+    classify_error_rows,
+    is_skippable,
+    next_checkpoint,
+    plan_chunks,
+)
 
 
 class BlockingErrors(Exception):
@@ -53,23 +66,24 @@ def take_lock(lock, key, owner):
 def run_import(rows, target, log, checkpoint, block=10, interrupt_after=0):
     """Replay rows in chunks; each chunk commits its rows and the checkpoint."""
     counts = {"created": 0, "updated": 0, "skipped": 0}
-    start = checkpoint + 1
-    while start <= len(rows):
-        end = min(start + block - 1, len(rows))
+    blocks = 0
+    for start, end in plan_chunks(len(rows), checkpoint, block):
         for row_no in range(start, end + 1):
             row = rows[row_no - 1]
-            if row["status"] == "error":
+            if is_skippable(row["status"], True):
                 counts["skipped"] += 1
                 continue
             key = row["natural_key"]
+            if any(entry["row_no"] == row_no for entry in log):
+                continue
             op = "update" if key in target else "insert"
             counts["created" if op == "insert" else "updated"] += 1
             target[key] = dict(row)
-            log.append({"op": op, "seq": len(log) + 1})
-        checkpoint = end
-        if interrupt_after and checkpoint // block == interrupt_after:
+            log.append({"op": op, "seq": len(log) + 1, "row_no": row_no})
+        checkpoint = next_checkpoint(checkpoint, end)
+        blocks += 1
+        if interrupt_after and blocks == interrupt_after:
             return dict(counts, checkpoint=checkpoint, interrupted=True)
-        start = end + 1
     return dict(counts, checkpoint=checkpoint, interrupted=False)
 
 
@@ -102,10 +116,10 @@ def main():
     print("== AC3 blocking error rows ==")
     rows = rows_of(7, "NK-E")
     rows[2]["status"] = rows[5]["status"] = "error"
-    errors = [r for r in rows if r["status"] == "error"]
-    print("error rows found: %d at row numbers %s" % (len(errors), [r["row_no"] for r in errors]))
+    error_count, error_numbers = classify_error_rows(rows)
+    print("error rows found: %d at row numbers %s" % (error_count, error_numbers))
     try:
-        raise BlockingErrors(len(errors))
+        raise BlockingErrors(error_count)
     except BlockingErrors as exc:
         print("skip_error_rows=false rejected with HAS_BLOCKING_ERRORS, error_rows =", exc.error_rows)
     target2, log2 = {}, []

@@ -21,6 +21,7 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
       db.py                  SQLAlchemy engine / session
       models.py              五个表的 ORM 定义（均在 imp3040 schema）
       importing/
+        policy.py            纯标准库决策逻辑（分块、续跑起点、error 行判定），执行器与离线脚本共用
         fingerprint.py       预演指纹（canonical JSON + sha256）
         lock.py             来源锁（SET NX + Lua 比对删除）
         progress.py         进度检查点（import:progress:{batch_id}）
@@ -46,14 +47,13 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 
 ## 4. 安装
 
-本仓库的依赖通过共享池安装，工程目录内只保留指向共享池的链接，不复制依赖文件。
-安装命令：
+标准安装（评审方按这条即可，无需任何内部工具）：
 
-    node "E:\AI接单\.dsh\skills\clawhunt-bidding\scripts\deps-pool.mjs" link <工程目录> --apply
+    python -m venv .venv
+    .venv/Scripts/python -m pip install -r requirements.txt
 
-共享池就绪后，用共享池内的解释器安装依赖：
-
-    <共享池 Python 解释器> -m pip install -r requirements.txt
+本机开发时另可用内部共享池加速，仅省下载时间，不是运行前提，仓库不依赖它；
+共享池只放依赖、不放任何源码，交付代码全部在本仓库内。
 
 ## 5. 配置
 
@@ -111,14 +111,18 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   只写其余行并记录 skipped_rows。
 - tests/test_ac4_change_log.py（AC4 日志计数）：预置 5 行待更新 + 7 行待新增，跑完后断言
   import_change_log 记录数等于 created_count + updated_count（12），且 seq 严格递增无重复。
+- tests/test_ac1_replay_is_idempotent.py（AC1 重放幂等）：把检查点回拨到已提交块之前再跑一次，断言业务表与
+  import_change_log 行数均不变、created+updated 归零、seq 严格递增。
+- tests/test_lock_ordering.py（AC2 顺序与租约安全）：先锁后校验、被拒批次释放自己的锁、
+  非持有者续期被拒、他人释放后重试取得。
 - tests/test_api_commit.py：接口的 202 / 404 / 409 各错误码路径。
 - tests/test_security_negative.py：故意易感的反向对照，证明错误行与被篡改指纹确实会变红、不会静默放行。
 
-预期：12 passed。
+预期：19 passed。
 
 ## 10. 测试结果（真实实测）
 
-在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：12 passed，退出码 0。
+在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：19 passed，退出码 0。
 完整原始输出见 docs/checks/pytest.log，机器可读结果见 docs/checks/pytest-junit.xml，
 迁移原始输出见 docs/checks/migration.log，中间件实测信息见 docs/checks/redis-pg-info.log，
 逐条 AC 的机器可读结论见 docs/checks/ac-states.log，AC 状态卡见 docs/screenshots/ac-states.png。
@@ -138,8 +142,13 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   因此检查点永远只可能指向已经提交的行，块内崩溃会连同检查点一起回滚。
 - 每块提交后写 Redis 进度（processed/total/percent）并续期来源锁 TTL。Redis 进度是观测面，
   PostgreSQL 检查点才是续传的唯一权威。
-- 重启时任务先读检查点，从下一行继续；业务表写入用 INSERT … ON CONFLICT DO UPDATE，
-  变更日志用 (batch_id, row_no, op) 唯一索引 + ON CONFLICT DO NOTHING 兜底，重复执行不会重复写行。
+- 重启时任务先读检查点，从下一行继续；业务表写入用 INSERT … ON CONFLICT DO UPDATE，并借
+  `RETURNING xmax = 0` 区分「真插入 / 冲突更新」，据此累加 created 或 updated，重放不会让计数虚高；
+  变更日志用 (batch_id, row_no, op) 唯一索引 + ON CONFLICT DO NOTHING + RETURNING id，
+  只有真正插进去的那次才递增 seq 并计入统计，重复执行既不重复写行、也不撞唯一约束。
+  检查点保证正常路径不重放，这一层只是崩溃重放时的兜底。
+- scripts/offline_demo.py 不重写判定逻辑，直接 import app.importing.policy（纯标准库），
+  因此离线自验跑的是交付代码本身；SQLAlchemy 事务边界、Redis 租约、arq 调度由 pytest 覆盖。
 - 每行写入都会在 import_change_log 记录 op、before_snapshot、after_snapshot 与递增 seq。
 - 终态：全部成功写 committed 并记录 committed_at、rollback_deadline；部分失败写
   partially_failed，并记录失败块的行号区间与异常摘要。

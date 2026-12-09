@@ -20,13 +20,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func, select, update as sa_update
+from sqlalchemy import func, literal_column, select, update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.importing.fingerprint import compute_fingerprint, compute_rows_digest
 from app.importing.lock import acquire, holder, release, renew, ttl as lock_ttl
+from app.importing.policy import (
+    classify_error_rows,
+    is_skippable,
+    next_checkpoint,
+    plan_chunks,
+)
 from app.importing.progress import read as read_progress, write as write_progress
 from app.models import ImportBatch, ImportChangeLog, ImportSourceRow, MemberSpaceBusiness
 
@@ -89,6 +95,7 @@ class BlockResult:
     created: int = 0
     updated: int = 0
     skipped: int = 0
+    replayed: int = 0
 
 
 @dataclass
@@ -127,13 +134,13 @@ def fetch_source_rows(session: Session, batch_id) -> List[ImportSourceRow]:
 
 
 def count_error_rows(rows: List[ImportSourceRow]) -> int:
-    return sum(1 for row in rows if row.row_status == ROW_ERROR)
+    return classify_error_rows(rows)[0]
 
 
 def error_sample(rows: List[ImportSourceRow], limit: int = 5) -> List[Dict[str, Any]]:
     sample: List[Dict[str, Any]] = []
     for row in rows:
-        if row.row_status == ROW_ERROR and len(sample) < limit:
+        if is_skippable(row.row_status, True) and len(sample) < limit:
             sample.append(
                 {"row_no": row.row_no, "field": row.error_field, "message": row.error_message}
             )
@@ -232,44 +239,43 @@ def _next_seq(session: Session) -> int:
     return int(session.scalar(select(func.nextval("imp3040.import_change_log_seq"))) or 0)
 
 
+_SET_COLUMNS = (
+    "site_id",
+    "name",
+    "category",
+    "amount_cents",
+    "external_ref",
+)
+
+
 def _apply_business_row(
     session: Session,
     batch: ImportBatch,
     row: ImportSourceRow,
     settings: Settings,
     block: BlockResult,
+    already_logged: set,
 ) -> None:
+    """Write one business row and its change-log entry.
+
+    The change log is keyed by (batch_id, row_no, op).  When the row number is
+    already logged, the chunk was committed before: nothing is written again,
+    so a crash replay cannot duplicate rows or change-log entries.
+    """
+
+    if row.row_no in already_logged:
+        block.replayed += 1
+        return
     payload = dict(row.payload or {})
     values = _business_values(batch, payload)
-    natural_key = values["natural_key"]
-    existing_id = session.scalar(
-        select(MemberSpaceBusiness.id).where(
+    existing = session.scalar(
+        select(MemberSpaceBusiness).where(
             MemberSpaceBusiness.org_id == batch.org_id,
-            MemberSpaceBusiness.natural_key == natural_key,
+            MemberSpaceBusiness.natural_key == values["natural_key"],
         )
     )
-    if existing_id is None:
-        op = "insert"
-        before: Optional[Dict[str, Any]] = None
-        after = dict(values)
-        session.execute(
-            pg_insert(MemberSpaceBusiness)
-            .values(**values, created_by=settings.committed_by)
-            .on_conflict_do_update(
-                index_elements=[MemberSpaceBusiness.org_id, MemberSpaceBusiness.natural_key],
-                set_={
-                    "site_id": values["site_id"],
-                    "name": values["name"],
-                    "category": values["category"],
-                    "amount_cents": values["amount_cents"],
-                    "external_ref": values["external_ref"],
-                },
-            )
-        )
-        block.created += 1
-    else:
-        existing = session.get(MemberSpaceBusiness, existing_id)
-        op = "update"
+    before: Optional[Dict[str, Any]] = None
+    if existing is not None:
         before = {
             "natural_key": existing.natural_key,
             "name": existing.name,
@@ -277,29 +283,49 @@ def _apply_business_row(
             "amount_cents": existing.amount_cents,
             "external_ref": existing.external_ref,
         }
-        after = dict(values)
-        session.execute(
-            sa_update(MemberSpaceBusiness)
-            .where(MemberSpaceBusiness.id == existing_id)
-            .values(
-                site_id=values["site_id"],
-                name=values["name"],
-                category=values["category"],
-                amount_cents=values["amount_cents"],
-                external_ref=values["external_ref"],
-            )
+    # xmax = 0 is true only for a freshly inserted tuple; a conflicting update
+    # leaves xmax at the updating transaction id.  This tells a real insert
+    # from an overwrite, so a replayed row is counted as an update, never as a
+    # second create.
+    stored = session.execute(
+        pg_insert(MemberSpaceBusiness)
+        .values(**values, created_by=settings.committed_by)
+        .on_conflict_do_update(
+            index_elements=[MemberSpaceBusiness.org_id, MemberSpaceBusiness.natural_key],
+            set_={name: values[name] for name in _SET_COLUMNS},
         )
+        .returning(
+            MemberSpaceBusiness.id,
+            literal_column("xmax = 0").label("inserted"),
+        )
+    ).one()
+    inserted = bool(stored[1])
+    op = "insert" if inserted else "update"
+    if inserted:
+        block.created += 1
+    else:
         block.updated += 1
-    session.add(
-        ImportChangeLog(
+    logged = session.execute(
+        pg_insert(ImportChangeLog)
+        .values(
             batch_id=batch.id,
             row_no=row.row_no,
             op=op,
             before_snapshot=before,
-            after_snapshot=after,
+            after_snapshot=dict(values),
             seq=_next_seq(session),
         )
-    )
+        .on_conflict_do_nothing(index_elements=["batch_id", "row_no", "op"])
+        .returning(ImportChangeLog.id)
+    ).fetchone()
+    if logged is None:
+        # Second line of defence: the (batch_id, row_no, op) conflict target
+        # already held this entry, so the counter bump above is undone.
+        if inserted:
+            block.created -= 1
+        else:
+            block.updated -= 1
+        block.replayed += 1
 
 
 def commit_chunk(
@@ -310,17 +336,30 @@ def commit_chunk(
     settings: Settings,
     block: BlockResult,
 ) -> None:
-    """Write one chunk and its checkpoint in a single PostgreSQL transaction."""
+    """Write one chunk and its checkpoint in a single PostgreSQL transaction.
 
+    Rows, change-log entries and the checkpoint commit together; the checkpoint
+    stops a replay on the normal path, and the change-log conflict target is
+    the idempotency backstop when a crash forces one.
+    """
+
+    already_logged = set(
+        session.scalars(
+            select(ImportChangeLog.row_no).where(
+                ImportChangeLog.batch_id == batch.id,
+                ImportChangeLog.row_no.in_([row.row_no for row in rows]),
+            )
+        )
+    )
     for row in rows:
+        if is_skippable(row.row_status, skip_error_rows):
+            block.skipped += 1
+            continue
         if row.row_status == ROW_ERROR:
-            if skip_error_rows:
-                block.skipped += 1
-                continue
             raise BlockingErrors(1, error_sample([row]))
-        _apply_business_row(session, batch, row, settings, block)
+        _apply_business_row(session, batch, row, settings, block, already_logged)
     session.flush()
-    batch.last_committed_row_no = block.block_end
+    batch.last_committed_row_no = next_checkpoint(batch.last_committed_row_no or 0, block.block_end)
     batch.skipped_rows = (batch.skipped_rows or 0) + block.skipped
     session.commit()
 
@@ -352,23 +391,22 @@ def run_import(
     rows = fetch_source_rows(session, batch.id)
     total = len(rows)
     by_no = {row.row_no: row for row in rows}
-    chunk_size = max(1, settings.chunk_size)
     checkpoint = min(batch.last_committed_row_no or 0, total)
-    start = checkpoint + 1
+    spans = plan_chunks(total, checkpoint, settings.chunk_size)
     failure_blocks: List[Dict[str, Any]] = []
     blocks_committed = 0
     created_count = 0
     updated_count = 0
     skipped_rows = 0
-    block = BlockResult(block_start=start, block_end=start)
+    block = BlockResult(block_start=checkpoint, block_end=checkpoint)
     try:
-        while start <= total:
-            end = min(start + chunk_size - 1, total)
+        for start, end in spans:
             block = BlockResult(block_start=start, block_end=end)
             commit_chunk(
                 session, batch, [by_no[n] for n in range(start, end + 1)],
                 skip_error_rows, settings, block,
             )
+            checkpoint = next_checkpoint(checkpoint, end)
             blocks_committed += 1
             created_count += block.created
             updated_count += block.updated
@@ -385,7 +423,6 @@ def run_import(
                     + str(block.block_end)
                     + ")"
                 )
-            start = end + 1
     except ProcessCrash:
         raise
     except Exception as exc:

@@ -1,9 +1,5 @@
-# prerequisite: schema reset before the migration
-# command: python -c reset (drop imp3040 schema, drop alembic_version)
-# exit code: 0
-RESET_OK
-
-
+# prerequisite: drop imp3040 schema and public.alembic_version before the run
+# reset output: RESET_OK
 # command: python -m alembic upgrade head
 # exit code: 0
 

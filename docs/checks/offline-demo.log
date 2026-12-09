@@ -1,4 +1,5 @@
 # command: python scripts/offline_demo.py
+# note: the demo imports app.importing.policy (stdlib only), not a rewritten copy
 # exit code: 0
 
 Offline import executor demo (standard library only)

@@ -15,12 +15,21 @@ Write-Output "FONT=$fontName"
 
 $lines = @(Get-Content -LiteralPath $log -Encoding UTF8) | Where-Object { $_ -ne "" }
 
-$width = 1220
 $titleFont = New-Object System.Drawing.Font($fontName, 18, [System.Drawing.FontStyle]::Bold)
-$bodyFont = New-Object System.Drawing.Font($fontName, 13, [System.Drawing.FontStyle]::Regular)
-$lineHeight = 26
+$bodyFont = New-Object System.Drawing.Font($fontName, 12, [System.Drawing.FontStyle]::Regular)
+$lineHeight = 24
+$probe = New-Object System.Drawing.Bitmap(10, 10)
+$pg = [System.Drawing.Graphics]::FromImage($probe)
+$maxWidth = 900
+foreach ($line in $lines) {
+    $size = $pg.MeasureString([string]$line, $bodyFont)
+    if ($size.Width -gt $maxWidth) { $maxWidth = $size.Width }
+}
+$pg.Dispose()
+$probe.Dispose()
+$width = [int][Math]::Min(3200, [Math]::Max(1220, $maxWidth + 70))
 $top = 80
-$height = $top + ($lines.Count * $lineHeight) + 40
+$height = $top + ($lines.Count * $lineHeight) + 60
 
 $bmp = New-Object System.Drawing.Bitmap($width, $height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)

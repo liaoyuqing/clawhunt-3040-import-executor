@@ -32,6 +32,8 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
       main.py               FastAPI 入口
     alembic/                迁移（env.py + versions/0001_initial.py）
     tests/                 pytest 测试（AC1–AC4、接口、安全反向对照）
+    pyproject.toml         app 包声明（setuptools，可 pip install -e .）
+    pytest.ini             测试配置（testpaths=tests，pythonpath = .）
     scripts/run_checks.py  一键迁移 + 测试 + 证据落盘
     scripts/report_env.py        中间件证据采集（PG / Redis 实测信息）
     scripts/render_ac_states.ps1 渲染 AC 状态卡 PNG（Windows GDI+，无第三方依赖）
@@ -51,6 +53,9 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 
     python -m venv .venv
     .venv/Scripts/python -m pip install -r requirements.txt
+    .venv/Scripts/python -m pip install -e .
+
+`pip install -e .` 按 pyproject.toml 把 app 包装进虚拟环境，装完在仓库外也能 import app；不装也能跑测试，因为 pytest.ini 中的 pythonpath = . 已把仓库根加入导入路径；scripts/offline_demo.py 自带 sys.path.insert，零第三方依赖可直接运行。
 
 本机开发时另可用内部共享池加速，仅省下载时间，不是运行前提，仓库不依赖它；
 共享池只放依赖、不放任何源码，交付代码全部在本仓库内。
@@ -97,9 +102,9 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 
 ## 9. 逐条测试与预期输出
 
-运行全部测试：
+运行全部测试（pytest.ini 已设 pythonpath = .，无需额外设置 PYTHONPATH）：
 
-    <共享池 Python 解释器> -m pytest -v
+    .venv/Scripts/python -m pytest -v
 
 - tests/test_ac1_checkpoint_resume.py（AC1 断点续传）：先用 IMPORT_CHUNK_SIZE=10 造 35 行 4 块，
   在第 3 块提交后强制中断进程，断言检查点为 30、业务表已写 30 行、进度为 30/35；
@@ -123,6 +128,9 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 ## 10. 测试结果（真实实测）
 
 在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：19 passed，退出码 0。
+另在干净目录（只复制仓库文件，排除 .venv、__pycache__、.pytest_cache）用全新虚拟环境复现：
+系统解释器先跑离线脚本退出码 0，装依赖后 pip install -e . 成功，仓库外 import app 成功，
+全量测试 19 passed，退出码 0；完整记录见 docs/checks/clean-env.log。
 完整原始输出见 docs/checks/pytest.log，机器可读结果见 docs/checks/pytest-junit.xml，
 迁移原始输出见 docs/checks/migration.log，中间件实测信息见 docs/checks/redis-pg-info.log，
 逐条 AC 的机器可读结论见 docs/checks/ac-states.log，AC 状态卡见 docs/screenshots/ac-states.png。
@@ -133,6 +141,8 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
     docs/checks/pytest-junit.xml        pytest junit 机器可读结果
     docs/checks/migration.log           alembic upgrade head 原始输出（含命令与退出码）
     docs/checks/redis-pg-info.log       PostgreSQL / Redis 实测信息
+    docs/checks/offline-demo.log        离线端到端脚本原始输出
+    docs/checks/clean-env.log           干净目录复现：离线脚本、安装、导入、全量测试
     docs/checks/ac-states.log           AC × 状态项 × 期望值 × 实测值 × 证据文件
     docs/screenshots/ac-states.png      AC 状态卡画面状态
 

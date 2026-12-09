@@ -415,7 +415,7 @@ def run_import(
             renew(redis_client, batch.org_id, batch.source_type, str(batch.id), settings.lock_ttl_seconds)
             if crash_after_blocks and blocks_committed == crash_after_blocks:
                 raise ProcessCrash(
-                    "simulated kill after block "
+                    "simulated process interruption after block "
                     + str(blocks_committed)
                     + " (rows "
                     + str(block.block_start)

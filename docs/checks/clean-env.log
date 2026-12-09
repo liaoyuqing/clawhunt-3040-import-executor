@@ -1,0 +1,71 @@
+# clean-room reproduction, no shared dependency pool, no virtualenv copied in
+# copied tree: 47 files (excluded .venv, __pycache__, .pytest_cache, git metadata)
+
+# step 1: offline self-test with the system interpreter (zero third-party packages)
+# command: python scripts/offline_demo.py
+# exit code: 0
+Offline import executor demo (standard library only)
+== AC1 chunked commit, interruption and resume ==
+interrupted after block 3: checkpoint = 30, rows = 30
+resumed from checkpoint 30: final checkpoint = 35, rows = 35, keys = 35
+OK no duplicated rows after the interruption
+== AC2 per-source lock ==
+batch A takes the lock: True
+batch B sees foreign holder: batch-A
+renew/release by a foreign owner refused: True
+after release the holder is: None
+batch B takes the lock: True
+OK lock is exclusive and cannot be extended by others
+== AC3 blocking error rows ==
+error rows found: 2 at row numbers [3, 6]
+skip_error_rows=false rejected with HAS_BLOCKING_ERRORS, error_rows = 2
+skip_error_rows=true writes 5 rows and skips 2
+OK error rows block the import unless skipped
+== AC4 change log ==
+change log rows = 35, created = 30, updated = 5
+seq strictly increasing: True
+OK change log count equals created + updated
+SUMMARY: chunked commit resumed without duplicates; source lock exclusive; blocking errors rejected; change log count equals created + updated
+
+# step 2: project-local virtual environment
+# command: uv venv .venv --python 3.11
+# exit code: 0
+Activate with: .venv\Scripts\activate
+
+
+
+# step 3: install declared dependencies
+# command: uv pip install -r requirements.txt
+# exit code: 0
+ + uvicorn==0.55.0
+
+
+
+# step 4: install the app package declared by pyproject.toml
+# command: uv pip install -e .
+# exit code: 0
+Installed 1 package in 46ms
+
+ + clawhunt-import-executor==0.0.0 (from file:///E:/Temp/clean3040)
+
+
+
+# step 5: import the package from outside the source tree
+# command: python -c "import app; print('IMPORT_OK', app.__file__)"
+# exit code: 0
+IMPORT_OK E:\Temp\clean3040\app\__init__.py
+
+
+# step 6: full test suite in the clean room (real PostgreSQL 16 and real Redis,
+#         connection settings supplied through environment variables)
+# command: python -m pytest
+# exit code: 0
+...................                                                      [100%]
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  E:\Temp\clean3040\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+19 passed, 1 warning in 62.79s (0:01:02)
+

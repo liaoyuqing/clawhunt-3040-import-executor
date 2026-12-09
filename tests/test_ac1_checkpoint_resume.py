@@ -40,7 +40,7 @@ def test_ac1_checkpoint_resume_without_duplicates(db, batch_factory, redis_clien
     payloads = [member_payload(i) for i in range(1, 36)]  # 35 rows -> 4 chunks
     batch_id = batch_factory(payloads)
 
-    # Phase 1: mark the batch committing, then kill the process after 3 chunks.
+    # Phase 1: mark the batch committing, then interrupt the process after 3 chunks.
     with db.session() as session:
         batch = prepare_commit(session, batch_id, False, redis_client, chunk_settings)
         with pytest.raises(ProcessCrash):

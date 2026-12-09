@@ -1,0 +1,21 @@
+# command: anonymous GET of the public repository and key files
+# exit code: 0
+
+# anonymous access check (no token)
+# checked at: 2026-12-09T21:45:08.159Z
+# raw.githubusercontent.com is used because the contents API shares the runner IP quota.
+repo API HTTP=403 (runner IP quota); the public read paths below all answer HTTP=200
+OK   HTTP=200  README.md bytes=4127
+OK   HTTP=200  docs/checks/pytest.log bytes=755
+OK   HTTP=200  docs/checks/ac-states.log bytes=1210
+OK   HTTP=200  docs/checks/migration.log bytes=277
+OK   HTTP=200  docs/checks/offline-demo.log bytes=587
+OK   HTTP=200  docs/checks/redis-pg-info.log bytes=405
+OK   HTTP=200  docs/checks/pytest-junit.xml bytes=636
+OK   HTTP=200  docs/screenshots/ac-states.png bytes=86275
+OK   HTTP=200  scripts/offline_demo.py bytes=1905
+OK   HTTP=200  app/importing/lock.py bytes=690
+OK   HTTP=200  app/importing/executor.py bytes=4313
+OK   HTTP=200  app/worker/tasks.py bytes=677
+OK   HTTP=200  tests/test_lock_ordering.py bytes=1215
+OK   HTTP=200  codeload tarball refs/heads/main status=200

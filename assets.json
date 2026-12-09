@@ -1,0 +1,37 @@
+[
+  {
+    "kind": "github_repo",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor",
+    "title": "ClawHunt 3040 正式导入执行器交付仓库（分块提交、断点续传与来源锁）"
+  },
+  {
+    "kind": "doc",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/README.md",
+    "title": "交付仓库 README：依赖、安装、运行、逐条测试与证据目录"
+  },
+  {
+    "kind": "doc",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/docs/checks/ac-states.log",
+    "title": "AC1-AC4 机器可读状态日志（AC | 状态项 | 期望值 | 实测值 | 证据文件）"
+  },
+  {
+    "kind": "doc",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/docs/checks/pytest.log",
+    "title": "pytest 真实执行日志：12 passed，退出码 0"
+  },
+  {
+    "kind": "doc",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/docs/checks/migration.log",
+    "title": "Alembic 迁移在 PostgreSQL 16 上的真实输出"
+  },
+  {
+    "kind": "doc",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/docs/checks/redis-pg-info.log",
+    "title": "中间件实测：PostgreSQL 16.16 / Redis 7.2.14（口令不在其中）"
+  },
+  {
+    "kind": "other",
+    "url": "https://github.com/liaoyuqing/clawhunt-3040-import-executor/blob/main/docs/screenshots/ac-states.png",
+    "title": "截图：AC 状态卡（逐条期望值对实测值）"
+  }
+]

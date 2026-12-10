@@ -79,7 +79,9 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 
     alembic upgrade head
 
-该迁移创建 imp3040 schema、五张表、import_change_log_seq 序列以及幂等所需的唯一索引。
+该迁移创建 imp3040 schema、五张表、import_change_log_seq 序列以及幂等所需的唯一索引；
+迁移版本表 alembic_version 也落在 imp3040 schema 内（alembic/env.py 按 IMPORT_SCHEMA 配置），
+因此与同库其它项目的版本表互不干扰，重置只需 DROP SCHEMA imp3040 CASCADE。
 
 ## 7. 运行
 
@@ -117,6 +119,8 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   只写其余行并记录 skipped_rows。
 - tests/test_ac4_change_log.py（AC4 日志计数）：预置 5 行待更新 + 7 行待新增，跑完后断言
   import_change_log 记录数等于 created_count + updated_count（12），且 seq 严格递增无重复。
+- tests/test_ac4_change_log_chain.py（AC4 链式日志）：同一 row_no 先后两次不同内容必须留下两条日志，
+  后一条的 before_snapshot 等于前一条的 after_snapshot；同一块原样重放不得新增日志、计数增量归零。
 - tests/test_ac1_replay_is_idempotent.py（AC1 重放幂等）：把检查点回拨到已提交块之前再跑一次，断言业务表与
   import_change_log 行数均不变、created+updated 归零、seq 严格递增。
 - tests/test_lock_ordering.py（AC2 顺序与租约安全）：先锁后校验、被拒批次释放自己的锁、
@@ -127,7 +131,8 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   app.importing.engine.drive_import，覆盖正常跑完、第 3 块后崩溃再按检查点续跑、检查点回拨重放（增量 0）、
   第 4 块抛异常（后续块不执行、失败块被记录、锁被释放）四个场景。
 
-预期：20 passed。
+预期：22 passed。
+（pytest.ini 的 addopts 已含 -q，再加 -q 会到 verbosity -2 而不打印汇总行，因此只传 `python -m pytest`。）
 
 静态检查：
 
@@ -137,10 +142,10 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 
 ## 10. 测试结果（真实实测）
 
-在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：20 passed，退出码 0。
-另在干净目录（只复制仓库文件，排除 .venv、__pycache__、.pytest_cache）用全新虚拟环境复现：
+在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：22 passed，退出码 0。
+另在干净目录（63 个文件，排除 .venv、.git、__pycache__、.pytest_cache）用全新虚拟环境复现：
 系统解释器先跑离线脚本退出码 0，装依赖后 pip install -e . 成功，仓库外 import app 成功，
-全量测试 20 passed，退出码 0；完整记录见 docs/checks/clean-env.log。
+用 .venv 解释器跑全量测试 22 passed，退出码 0；完整记录见 docs/checks/clean-env.log。
 完整原始输出见 docs/checks/pytest.log，机器可读结果见 docs/checks/pytest-junit.xml，
 迁移原始输出见 docs/checks/migration.log，中间件实测信息见 docs/checks/redis-pg-info.log，
 逐条 AC 的机器可读结论见 docs/checks/ac-states.log，AC 状态卡见 docs/screenshots/ac-states.png。
@@ -161,11 +166,14 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
 - 每块的写库与 import_batch.last_committed_row_no 更新在同一个 PostgreSQL 事务内提交，
   因此检查点永远只可能指向已经提交的行，块内崩溃会连同检查点一起回滚。
 - 每块提交后写 Redis 进度（processed/total/percent）并续期来源锁 TTL。Redis 进度是观测面，
-  PostgreSQL 检查点才是续传的唯一权威。
+  PostgreSQL 检查点才是续传的唯一权威。块内顺序是先续租、再开事务写库，续不上租约时本块一行不落；
+  提交后的续租由 engine 的 on_renew 负责，因此续租失败不会出现「数据已落库但租约已过期」的窗口。
 - 重启时任务先读检查点，从下一行继续；业务表写入用 INSERT … ON CONFLICT DO UPDATE，并借
   `RETURNING xmax = 0` 区分「真插入 / 冲突更新」，据此累加 created 或 updated，重放不会让计数虚高；
-  变更日志用 (batch_id, row_no, op) 唯一索引 + ON CONFLICT DO NOTHING + RETURNING id，
-  只有真正插进去的那次才递增 seq 并计入统计，重复执行既不重复写行、也不撞唯一约束。
+  变更日志用 (batch_id, row_no, row_digest) 唯一索引 + ON CONFLICT DO NOTHING + RETURNING id，
+  row_digest 是该行 payload 规范化 JSON 的 SHA-256：同一行同一内容重放不新增日志，同一行换了内容
+  则追加一条新日志，所以「每次变更一条记录」与「重放幂等」互不冲突，只有真正插进去的那次才递增
+  seq 并计入统计；另建 (batch_id, row_no) 普通索引供按行排查，重复执行既不重复写行、也不撞唯一约束。
   检查点保证正常路径不重放，这一层只是崩溃重放时的兜底。
 - scripts/offline_demo.py 不重写编排逻辑，直接 import app.importing.engine.drive_import（纯标准库），
   用内存假 store 与内存假锁跑四个场景，因此离线自验跑的是交付代码本身的同一段主循环；

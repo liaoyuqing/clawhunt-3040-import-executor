@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from app.config import Settings
 from app.importing.executor import prepare_commit, run_import
+from app.importing.lock import acquire
 from app.models import ImportBatch, ImportChangeLog, MemberSpaceBusiness
 
 from tests.conftest import member_payload
@@ -68,6 +69,14 @@ def test_replayed_chunk_writes_nothing_again(db, batch_factory, redis_client, se
         batch.status = "committing"
         batch.last_committed_row_no = 10
         session.commit()
+        # The recovering worker takes the source lease back before it replays.
+        acquire(
+            redis_client,
+            batch.org_id,
+            batch.source_type,
+            str(batch.id),
+            chunk_settings.lock_ttl_seconds,
+        )
 
     with db.session() as session:
         batch = session.get(ImportBatch, batch_id)

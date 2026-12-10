@@ -106,8 +106,9 @@ class ImportChangeLog(Base):
 
     __tablename__ = "import_change_log"
     __table_args__ = (
-        UniqueConstraint("batch_id", "row_no", "op", name="uq_change_log_batch_row_op"),
+        UniqueConstraint("batch_id", "row_no", "row_digest", name="uq_change_log_batch_row_digest"),
         Index("ix_change_log_batch_seq", "batch_id", "seq"),
+        Index("ix_change_log_batch_row", "batch_id", "row_no"),
         {"schema": SCHEMA},
     )
 
@@ -117,6 +118,7 @@ class ImportChangeLog(Base):
     op = Column(String(16), nullable=False)
     before_snapshot = Column(JSONB, nullable=True)
     after_snapshot = Column(JSONB, nullable=True)
+    row_digest = Column(String(64), nullable=True)
     seq = Column(BigInteger, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_now)
 

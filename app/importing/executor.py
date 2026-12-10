@@ -25,7 +25,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.importing.fingerprint import compute_fingerprint, compute_rows_digest
+from app.importing.fingerprint import compute_fingerprint, compute_row_digest, compute_rows_digest
 from app.importing.engine import ProcessCrash as ProcessCrash, drive_import
 from app.importing.lock import acquire, holder, release, renew, ttl as lock_ttl
 from app.importing.policy import (
@@ -250,15 +250,18 @@ def _apply_business_row(
 ) -> None:
     """Write one business row and its change-log entry.
 
-    The change log is keyed by (batch_id, row_no, op).  When the row number is
-    already logged, the chunk was committed before: nothing is written again,
-    so a crash replay cannot duplicate rows or change-log entries.
+    The change log is keyed by (batch_id, row_no, row_digest).  A row number
+    whose payload digest was already logged under this batch is a replay of a
+    committed chunk: nothing is written again.  A row number whose content
+    changed is a real new change and gets its own log entry, so the sequence of
+    updates on one business row is preserved.
     """
 
-    if row.row_no in already_logged:
+    payload = dict(row.payload or {})
+    digest = compute_row_digest(payload)
+    if (row.row_no, digest) in already_logged:
         block.replayed += 1
         return
-    payload = dict(row.payload or {})
     values = _business_values(batch, payload)
     existing = session.scalar(
         select(MemberSpaceBusiness).where(
@@ -268,7 +271,11 @@ def _apply_business_row(
     )
     before: Optional[Dict[str, Any]] = None
     if existing is not None:
+        # Same columns as after_snapshot, so two entries for one business row
+        # chain: the second entry's before equals the first entry's after.
         before = {
+            "org_id": existing.org_id,
+            "site_id": existing.site_id,
             "natural_key": existing.natural_key,
             "name": existing.name,
             "category": existing.category,
@@ -305,14 +312,15 @@ def _apply_business_row(
             op=op,
             before_snapshot=before,
             after_snapshot=dict(values),
+            row_digest=digest,
             seq=_next_seq(session),
         )
-        .on_conflict_do_nothing(index_elements=["batch_id", "row_no", "op"])
+        .on_conflict_do_nothing(index_elements=["batch_id", "row_no", "row_digest"])
         .returning(ImportChangeLog.id)
     ).fetchone()
     if logged is None:
-        # Second line of defence: the (batch_id, row_no, op) conflict target
-        # already held this entry, so the counter bump above is undone.
+        # Second line of defence: the (batch_id, row_no, row_digest) conflict
+        # target already held this entry, so the counter bump above is undone.
         if inserted:
             block.created -= 1
         else:
@@ -327,21 +335,41 @@ def commit_chunk(
     skip_error_rows: bool,
     settings: Settings,
     block: BlockResult,
+    redis_client=None,
 ) -> None:
     """Write one chunk and its checkpoint in a single PostgreSQL transaction.
 
     Rows, change-log entries and the checkpoint commit together; the checkpoint
     stops a replay on the normal path, and the change-log conflict target is
     the idempotency backstop when a crash forces one.
+
+    The source lease is renewed BEFORE this chunk is committed.  The TTL is
+    far larger than one chunk, but if the process dies between the commit and
+    the post-commit renewal the data would be durable while the lease ran out
+    and another batch could take the source.  Renewing first removes that gap:
+    a failed renewal means the lease already moved on, so the chunk is not
+    committed at all and ImportLocked is raised.
     """
 
+    if redis_client is not None and not renew(
+        redis_client,
+        batch.org_id,
+        batch.source_type,
+        str(batch.id),
+        settings.lock_ttl_seconds,
+    ):
+        raise ImportLocked(
+            holder(redis_client, batch.org_id, batch.source_type) or LOCK_UNKNOWN_HOLDER,
+            lock_ttl(redis_client, batch.org_id, batch.source_type),
+        )
+
     already_logged = set(
-        session.scalars(
-            select(ImportChangeLog.row_no).where(
+        session.execute(
+            select(ImportChangeLog.row_no, ImportChangeLog.row_digest).where(
                 ImportChangeLog.batch_id == batch.id,
                 ImportChangeLog.row_no.in_([row.row_no for row in rows]),
             )
-        )
+        ).all()
     )
     for row in rows:
         if is_skippable(row.row_status, skip_error_rows):
@@ -399,6 +427,7 @@ def run_import(
             skip_error_rows,
             settings,
             block,
+            redis_client,
         )
         return block.created, block.updated, block.skipped
 

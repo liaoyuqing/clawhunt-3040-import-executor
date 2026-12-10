@@ -1,9 +1,11 @@
-# command: python scripts/offline_demo.py
+﻿# command: python scripts/offline_demo.py
 # note: the demo drives app.importing.engine.drive_import (stdlib only) over an in-memory store and lock
 # exit code: 0
 
 Offline executor self-test: engine.drive_import over in-memory store and lock
+change log replay key: (batch_id, row_no, row_digest)
 scenario 1 normal: blocks=4 checkpoint=35 created=30 updated=5 skipped=0
+scenario 1 lease: renew_before_commit=True renews=8 (2 per block)
 scenario 2 crash after block 3: checkpoint=30 rows=30 progress=30/35
 scenario 2 resume: final_checkpoint=35 rows=35 keys=35 created=30 updated=5
 scenario 3 replay from checkpoint 10: rows=35 keys=35 delta_created=0 delta_updated=0

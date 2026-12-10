@@ -91,14 +91,18 @@ def upgrade() -> None:
         sa.Column("op", sa.String(length=16), nullable=False),
         sa.Column("before_snapshot", postgresql.JSONB(), nullable=True),
         sa.Column("after_snapshot", postgresql.JSONB(), nullable=True),
+        sa.Column("row_digest", sa.String(length=64), nullable=True),
         sa.Column("seq", sa.BigInteger(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("batch_id", "row_no", "op", name="uq_change_log_batch_row_op"),
+        sa.UniqueConstraint(
+            "batch_id", "row_no", "row_digest", name="uq_change_log_batch_row_digest"
+        ),
         schema=SCHEMA,
     )
     op.create_index("ix_change_log_batch_id", "import_change_log", ["batch_id"], schema=SCHEMA)
     op.create_index("ix_change_log_batch_seq", "import_change_log", ["batch_id", "seq"], schema=SCHEMA)
+    op.create_index("ix_change_log_batch_row", "import_change_log", ["batch_id", "row_no"], schema=SCHEMA)
 
     op.create_table(
         "member_space_business",

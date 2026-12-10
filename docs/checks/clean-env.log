@@ -1,11 +1,14 @@
 # clean-room reproduction: fresh copy of the repository, no shared dependency pool, no virtualenv carried over
-# the copy excludes .venv, .git, __pycache__, .pytest_cache and reparse points: 50 files
+# the copy excludes .venv, .git, __pycache__, .pytest_cache and reparse points: 63 files
 
 # step 1: offline executor self-test with the system interpreter (zero third-party packages)
 # command: python scripts/offline_demo.py
+# interpreter: Python 3.11.9 (system, not the project virtualenv)
 # exit code: 0
 Offline executor self-test: engine.drive_import over in-memory store and lock
+change log replay key: (batch_id, row_no, row_digest)
 scenario 1 normal: blocks=4 checkpoint=35 created=30 updated=5 skipped=0
+scenario 1 lease: renew_before_commit=True renews=8 (2 per block)
 scenario 2 crash after block 3: checkpoint=30 rows=30 progress=30/35
 scenario 2 resume: final_checkpoint=35 rows=35 keys=35 created=30 updated=5
 scenario 3 replay from checkpoint 10: rows=35 keys=35 delta_created=0 delta_updated=0
@@ -23,6 +26,8 @@ Activate with: .venv\Scripts\activate
 # step 3: install the declared dependencies
 # command: uv pip install -r requirements.txt
 # exit code: 0
+ + starlette==1.10.0
+ + typing-extensions==4.16.0
  + typing-inspection==0.4.5
  + tzdata==2026.6
  + uvicorn==0.55.0
@@ -30,26 +35,22 @@ Activate with: .venv\Scripts\activate
 # step 4: install the app package declared in pyproject.toml
 # command: uv pip install -e .
 # exit code: 0
-Prepared 1 package in 2.78s
-Installed 1 package in 16ms
- + clawhunt-import-executor==0.0.0 (from file:///E:/Temp/clean3040e)
+Resolved 25 packages in 27ms
+   Building clawhunt-import-executor @ file:///E:/Temp/clean3040f
+      Built clawhunt-import-executor @ file:///E:/Temp/clean3040f
+Prepared 1 package in 7.60s
+Installed 1 package in 32ms
+ + clawhunt-import-executor==0.0.0 (from file:///E:/Temp/clean3040f)
 
 # step 5: import the package from outside the source tree
-# command: python imp_check.py   (run from a directory outside the source tree)
+# command: .venv\Scripts\python.exe imp_check.py   (run from a directory outside the source tree)
 # exit code: 0
-IMPORT_OK E:\Temp\clean3040e\app\__init__.py
+IMPORT_OK E:\Temp\clean3040f\app\__init__.py
 ENGINE_OK drive_import
 
 # step 6: full test suite in the clean room (real PostgreSQL 16 and real Redis,
 #         connection settings injected through environment variables)
-# command: python -m pytest
+# command: .venv\Scripts\python.exe -m pytest
 # exit code: 0
-....................                                                     [100%]
-============================== warnings summary ===============================
-.venv\Lib\site-packages\fastapi\testclient.py:1
-  E:\Temp\clean3040e\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
-    from starlette.testclient import TestClient as TestClient  # noqa
-
--- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-20 passed, 1 warning in 57.45s
-
+......................                                                   [100%]
+22 passed, 1 warning in 70.32s (0:01:10)

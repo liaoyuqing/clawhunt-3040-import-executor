@@ -25,6 +25,11 @@ def compute_rows_digest(payloads: Iterable[Any]) -> str:
     return digest.hexdigest()
 
 
+def compute_row_digest(payload: Any) -> str:
+    """Digest of one source row payload, used as the change-log replay key."""
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def compute_fingerprint(rows_digest: str, schema_version: str, parser_version: str) -> str:
     payload = canonical_json(
         {

@@ -1,21 +1,47 @@
-# command: anonymous GET of the public repository and key files (no token)
+# command: node anon_log3040.mjs (anonymous GET of the public tarball, no token)
 # exit code: 0
+# one unauthenticated request to codeload; the archive is unpacked in memory, so every size
+# below is the real file size inside the public copy and every needle is checked against it.
+# tarball: HTTP=200 bytes=191848 sha256=1E786D6B97BD7E145703F717392409BD3D4FDEBC5452E846ED21706338593688
 
-# unauthenticated access check; the contents API is used because the raw file host was
-# timing out from this network at check time. Sizes are the repository blob sizes.
-OK   HTTP=200  README.md bytes=10242
-OK   HTTP=200  pyproject.toml bytes=589
-OK   HTTP=200  pytest.ini bytes=59
+OK   HTTP=200  README.md bytes=12184
+OK   HTTP=200  pyproject.toml bytes=911
+OK   HTTP=200  pytest.ini bytes=131
 OK   HTTP=200  requirements.txt bytes=221
-OK   HTTP=200  docs/checks/pytest.log bytes=1778
-OK   HTTP=200  docs/checks/pytest-junit.xml bytes=2384
-OK   HTTP=200  docs/checks/migration.log bytes=403
-OK   HTTP=200  docs/checks/clean-env.log bytes=2781
-OK   HTTP=200  docs/checks/offline-demo.log bytes=1194
-OK   HTTP=200  docs/checks/redis-pg-info.log bytes=582
-OK   HTTP=200  docs/checks/ac-states.log bytes=3542
-OK   HTTP=200  docs/screenshots/ac-states.png bytes=145668
 OK   HTTP=200  app/importing/policy.py bytes=1451
-OK   HTTP=200  app/importing/executor.py bytes=17090
-OK   HTTP=200  tests/test_ac1_replay_is_idempotent.py bytes=4108
-OK_COUNT=15/15
+OK   HTTP=200  app/importing/engine.py bytes=3613
+OK   HTTP=200  app/importing/executor.py bytes=17306
+OK   HTTP=200  app/importing/fingerprint.py bytes=1362
+OK   HTTP=200  app/importing/lock.py bytes=1866
+OK   HTTP=200  app/models.py bytes=6000
+OK   HTTP=200  alembic/versions/0001_initial.py bytes=7349
+OK   HTTP=200  app/api/import_batches.py bytes=2832
+OK   HTTP=200  app/worker/tasks.py bytes=1742
+OK   HTTP=200  tests/test_ac1_checkpoint_resume.py bytes=5108
+OK   HTTP=200  tests/test_ac1_replay_is_idempotent.py bytes=4407
+OK   HTTP=200  tests/test_ac4_change_log.py bytes=2650
+OK   HTTP=200  tests/test_ac4_change_log_chain.py bytes=5049
+OK   HTTP=200  docs/checks/pytest.log bytes=805
+OK   HTTP=200  docs/checks/pytest-junit.xml bytes=2748
+OK   HTTP=200  docs/checks/migration.log bytes=792
+OK   HTTP=200  docs/checks/clean-env.log bytes=2613
+OK   HTTP=200  docs/checks/offline-demo.log bytes=881
+OK   HTTP=200  docs/checks/redis-pg-info.log bytes=582
+OK   HTTP=200  docs/checks/ac-states.log bytes=4851
+OK   HTTP=200  docs/screenshots/ac-states.png bytes=156328
+
+# content needles: each claim in the delivery note was checked against the anonymous copy
+OK   contains "22 passed"  docs/checks/pytest.log
+OK   contains "22 passed"  docs/checks/clean-env.log
+OK   contains "续租排在提交之前"  docs/checks/ac-states.log
+OK   contains "row_digest=digest"  app/importing/executor.py
+OK   contains "on_conflict_do_nothing"  app/importing/executor.py
+OK   contains "def run_import("  app/importing/executor.py
+OK   contains "def compute_row_digest("  app/importing/fingerprint.py
+OK   contains "def drive_import("  app/importing/engine.py
+OK   contains "uq_change_log_batch_row_digest"  app/models.py
+OK   contains "uq_change_log_batch_row_digest"  alembic/versions/0001_initial.py
+OK   contains "test_replaying_the_same_chunk_appends_nothing"  tests/test_ac4_change_log_chain.py
+
+OK_COUNT=25/25
+NEEDLE_FAILURES=0

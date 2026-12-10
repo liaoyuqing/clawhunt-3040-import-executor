@@ -1,4 +1,4 @@
-# command: python -m pytest -v (20 cases; results re-run and redirected to docs/checks/pytest.log)
+# command: python -m pytest (22 cases; raw output in docs/checks/pytest.log)
 AC | 状态项 | 期望值 | 实测值 | 证据文件
 AC1 | 第 3 分块提交后中断进程 | 进程在第 3 个分块提交后被终止，业务表与检查点保持已提交状态 | 第 3 块提交后进程被中断，业务表保留已提交的 3 个分块 | docs/checks/pytest.log
 AC1 | 重启后从检查点继续 | 重启后从 last_committed_row_no 的下一行继续，不重复写入 | 重启后从检查点续跑，已提交分块未重复写入 | docs/checks/pytest.log
@@ -6,8 +6,10 @@ AC1 | 业务表最终无重复执行 | 业务表行数与变更日志计数均�
 AC1 | 业务行、日志、检查点同事务提交 | 单次 session.commit() 同时提交三者，第二个连接看不到半成品 | 断言通过：提交前 0/0/0，提交后 10/10/10 | docs/checks/pytest.log
 AC1 | 重放已提交分块 | 检查点回拨后重跑，业务表与变更日志行数均不变 | 断言通过：业务表 35 行、change_log 35 行，重放增量 0 | docs/checks/pytest.log
 AC1 | 重放后 AC4 恒等式仍成立 | created + updated == change_log 行数（含重放） | 断言通过：重放 created+updated 增量 0 == 日志增量 0 | docs/checks/pytest.log
+AC1 | 编排与离线自验共用同一循环 | 生产 run_import 与离线脚本都调用 engine.drive_import | 断言通过：tests/test_engine_offline.py 直接驱动同一函数 | docs/checks/offline-demo.log
 AC2 | 同一来源同时提交两个批次 | 第二个批次被拒绝，返回 409 IMPORT_LOCKED | 第二个批次返回 IMPORT_LOCKED，测试断言通过 | docs/checks/pytest.log
 AC2 | 来源锁持有者与 TTL | 锁值为首个批次 id，TTL 1800 秒并在每块提交时续期 | 锁持有者为首个批次 id，锁 TTL 续期生效 | docs/checks/pytest.log
+AC2 | 续租排在提交之前 | 每块先续租再开事务；续不上租约时本块一行不落 | 断言通过：renew 失败抛 ImportLocked，业务表与检查点均未推进 | docs/checks/pytest.log
 AC2 | 带 error 行的批次也先检查来源锁 | 校验前先取锁，带 error 行的批次返回 IMPORT_LOCKED 而非 HAS_BLOCKING_ERRORS | 断言通过：返回 IMPORT_LOCKED，锁持有者为批次 A | docs/checks/pytest.log
 AC2 | 被拒批次释放自己取得的锁 | 校验失败后释放锁，同来源下一批次可取得锁 | 断言通过：释放后 holder 为空，下一批次取得锁 | docs/checks/pytest.log
 AC2 | 锁续期只对持有者生效 | 非持有者调用 renew 返回 False 且 TTL 不延长 | 断言通过：非持有者 renew 被拒且 TTL 未延长 | docs/checks/pytest.log
@@ -15,7 +17,11 @@ AC3 | 存在 error 行且 skip_error_rows=false | 拒绝执行并返回 409 HAS_
 AC3 | 存在 error 行且 skip_error_rows=true | 跳过 error 行，其余行正常写入 | 跳过 2 行、写入 5 行 | docs/checks/pytest.log
 AC4 | import_change_log 记录数 | 等于 created_count 与 updated_count 之和 | 断言通过：35 行 == created 30 + updated 5 | docs/checks/pytest.log
 AC4 | 变更日志字段完整性 | 记录 op、before_snapshot、after_snapshot 与递增 seq | update 带 before_snapshot，base 快照为空 | docs/checks/pytest.log
+AC4 | 同一行第二次真实变更 | 追加第二条日志，before 快照等于第一条 after 快照 | 断言通过：2 条日志 op 为 insert/update，快照首尾相接 | docs/checks/pytest.log
+AC4 | 同一内容重放 | 不追加日志，created+updated 不虚高 | 断言通过：重放后日志仍 12 条，增量 0 | docs/checks/pytest.log
 AC4 | seq 严格递增 | change_log.seq 两两递增无重复 | 断言通过：12 条 seq 严格递增 | docs/checks/pytest.log
 POLICY | 离线脚本与执行器共用决策代码 | offline_demo 直接 import app.importing.policy，非影子实现 | 断言通过：executor 与 demo 引用同一模块 | docs/checks/offline-demo.log
 ENGINE | 离线执行器主循环自验 | engine.drive_import 跑正常/崩溃续跑/重放/失败四场景，全部断言通过 | ALL SCENARIOS OK，退出码 0（35/30/5、增量 0、失败块 31-40、锁已释放） | docs/checks/offline-demo.log
 OFFLINE | 离线端到端自验脚本 | 纯标准库、不连数据库与缓存、决策逻辑取自交付代码，退出码 0 | 四项语义全部断言通过（35/30/5），退出码 0 | docs/checks/offline-demo.log
+SUITE | 全量测试 | 连真实 PostgreSQL 16 与真实 Redis，全部通过 | 22 passed, 1 warning，退出码 0 | docs/checks/pytest.log
+SUITE | 干净目录复现 | 只复制仓库文件、全新虚拟环境，安装与全量测试均通过 | 22 passed, 1 warning，退出码 0 | docs/checks/clean-env.log

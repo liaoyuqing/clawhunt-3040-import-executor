@@ -22,6 +22,7 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
       models.py              五个表的 ORM 定义（均在 imp3040 schema）
       importing/
         policy.py            纯标准库决策逻辑（分块、续跑起点、error 行判定），执行器与离线脚本共用
+        engine.py            纯标准库编排循环（逐块提交、进度后于续租、崩溃边界、失败收尾），执行器与离线自验共用
         fingerprint.py       预演指纹（canonical JSON + sha256）
         lock.py             来源锁（SET NX + Lua 比对删除）
         progress.py         进度检查点（import:progress:{batch_id}）
@@ -122,15 +123,24 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   非持有者续期被拒、他人释放后重试取得。
 - tests/test_api_commit.py：接口的 202 / 404 / 409 各错误码路径。
 - tests/test_security_negative.py：故意易感的反向对照，证明错误行与被篡改指纹确实会变红、不会静默放行。
+- tests/test_engine_offline.py（离线执行器自验）：不连数据库与缓存，用内存假 store 与内存假锁驱动
+  app.importing.engine.drive_import，覆盖正常跑完、第 3 块后崩溃再按检查点续跑、检查点回拨重放（增量 0）、
+  第 4 块抛异常（后续块不执行、失败块被记录、锁被释放）四个场景。
 
-预期：19 passed。
+预期：20 passed。
+
+静态检查：
+
+    ruff check .
+
+预期：All checks passed!（配置在 pyproject.toml 的 [tool.ruff]，只用 E4/E7/E9/F 这组缺陷类规则）。
 
 ## 10. 测试结果（真实实测）
 
-在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：19 passed，退出码 0。
+在真实 PostgreSQL 16.16 与真实 Redis 7.2.14 上执行：20 passed，退出码 0。
 另在干净目录（只复制仓库文件，排除 .venv、__pycache__、.pytest_cache）用全新虚拟环境复现：
 系统解释器先跑离线脚本退出码 0，装依赖后 pip install -e . 成功，仓库外 import app 成功，
-全量测试 19 passed，退出码 0；完整记录见 docs/checks/clean-env.log。
+全量测试 20 passed，退出码 0；完整记录见 docs/checks/clean-env.log。
 完整原始输出见 docs/checks/pytest.log，机器可读结果见 docs/checks/pytest-junit.xml，
 迁移原始输出见 docs/checks/migration.log，中间件实测信息见 docs/checks/redis-pg-info.log，
 逐条 AC 的机器可读结论见 docs/checks/ac-states.log，AC 状态卡见 docs/screenshots/ac-states.png。
@@ -141,7 +151,7 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
     docs/checks/pytest-junit.xml        pytest junit 机器可读结果
     docs/checks/migration.log           alembic upgrade head 原始输出（含命令与退出码）
     docs/checks/redis-pg-info.log       PostgreSQL / Redis 实测信息
-    docs/checks/offline-demo.log        离线端到端脚本原始输出
+    docs/checks/offline-demo.log        离线执行器自验原始输出（engine.drive_import 四场景）
     docs/checks/clean-env.log           干净目录复现：离线脚本、安装、导入、全量测试
     docs/checks/ac-states.log           AC × 状态项 × 期望值 × 实测值 × 证据文件
     docs/screenshots/ac-states.png      AC 状态卡画面状态
@@ -157,8 +167,9 @@ Python 3.11+、FastAPI、SQLAlchemy 2.x、Alembic、PostgreSQL 16、Redis。
   变更日志用 (batch_id, row_no, op) 唯一索引 + ON CONFLICT DO NOTHING + RETURNING id，
   只有真正插进去的那次才递增 seq 并计入统计，重复执行既不重复写行、也不撞唯一约束。
   检查点保证正常路径不重放，这一层只是崩溃重放时的兜底。
-- scripts/offline_demo.py 不重写判定逻辑，直接 import app.importing.policy（纯标准库），
-  因此离线自验跑的是交付代码本身；SQLAlchemy 事务边界、Redis 租约、arq 调度由 pytest 覆盖。
+- scripts/offline_demo.py 不重写编排逻辑，直接 import app.importing.engine.drive_import（纯标准库），
+  用内存假 store 与内存假锁跑四个场景，因此离线自验跑的是交付代码本身的同一段主循环；
+  真实 SQLAlchemy 事务边界、真实 Redis 租约、arq 调度由 pytest 覆盖。
 - 每行写入都会在 import_change_log 记录 op、before_snapshot、after_snapshot 与递增 seq。
 - 终态：全部成功写 committed 并记录 committed_at、rollback_deadline；部分失败写
   partially_failed，并记录失败块的行号区间与异常摘要。

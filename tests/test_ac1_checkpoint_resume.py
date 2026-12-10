@@ -6,7 +6,6 @@ import pytest
 from sqlalchemy import func, select
 
 from app.config import Settings
-from app.db import Database
 from app.importing.executor import (
     BlockResult,
     ProcessCrash,

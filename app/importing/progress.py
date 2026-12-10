@@ -6,8 +6,6 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-import redis
-
 PROGRESS_PREFIX = "import:progress:"
 PROGRESS_TTL_SECONDS = 86400
 

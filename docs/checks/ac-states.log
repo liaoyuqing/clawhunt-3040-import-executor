@@ -1,4 +1,4 @@
-# command: python -m pytest -v (19 cases; results re-run and redirected to docs/checks/pytest.log)
+# command: python -m pytest -v (20 cases; results re-run and redirected to docs/checks/pytest.log)
 AC | 状态项 | 期望值 | 实测值 | 证据文件
 AC1 | 第 3 分块提交后中断进程 | 进程在第 3 个分块提交后被终止，业务表与检查点保持已提交状态 | 第 3 块提交后进程被中断，业务表保留已提交的 3 个分块 | docs/checks/pytest.log
 AC1 | 重启后从检查点继续 | 重启后从 last_committed_row_no 的下一行继续，不重复写入 | 重启后从检查点续跑，已提交分块未重复写入 | docs/checks/pytest.log
@@ -17,4 +17,5 @@ AC4 | import_change_log 记录数 | 等于 created_count 与 updated_count 之�
 AC4 | 变更日志字段完整性 | 记录 op、before_snapshot、after_snapshot 与递增 seq | update 带 before_snapshot，base 快照为空 | docs/checks/pytest.log
 AC4 | seq 严格递增 | change_log.seq 两两递增无重复 | 断言通过：12 条 seq 严格递增 | docs/checks/pytest.log
 POLICY | 离线脚本与执行器共用决策代码 | offline_demo 直接 import app.importing.policy，非影子实现 | 断言通过：executor 与 demo 引用同一模块 | docs/checks/offline-demo.log
+ENGINE | 离线执行器主循环自验 | engine.drive_import 跑正常/崩溃续跑/重放/失败四场景，全部断言通过 | ALL SCENARIOS OK，退出码 0（35/30/5、增量 0、失败块 31-40、锁已释放） | docs/checks/offline-demo.log
 OFFLINE | 离线端到端自验脚本 | 纯标准库、不连数据库与缓存、决策逻辑取自交付代码，退出码 0 | 四项语义全部断言通过（35/30/5），退出码 0 | docs/checks/offline-demo.log

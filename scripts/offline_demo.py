@@ -1,141 +1,223 @@
-"""Offline demo of the formal import executor (standard library only).
+"""Offline self-test of the import executor (standard library only).
 
-No third-party package, no database, no Redis: the four acceptance
-semantics run over in-memory structures.  The chunk plan, the error-row
-decisions and the checkpoint rule are imported from app.importing.policy --
-the same module the executor calls -- so this demo exercises shipped code
-rather than a rewritten twin.  Run: python scripts/offline_demo.py
+This runs app.importing.engine.drive_import -- the same orchestration loop the
+PostgreSQL executor uses -- against an in-memory store and an in-memory source
+lock.  No database, no Redis, no third-party package: every number printed is
+produced by the shipped engine, and a failed expectation aborts with a
+traceback (exit code 1) rather than printing a success line.
+
+Run: python scripts/offline_demo.py
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.importing.policy import (
-    classify_error_rows,
-    is_skippable,
-    next_checkpoint,
-    plan_chunks,
-)
+from app.importing.engine import STATUS_PARTIALLY_FAILED, ProcessCrash, drive_import
+from app.importing.policy import is_skippable, plan_chunks
+
+LOCK_TTL_SECONDS = 1800
+KEY = "org-demo:member_space"
 
 
-class BlockingErrors(Exception):
-    def __init__(self, n):
-        self.error_rows = n
-
-
-class SourceLock:
-    """Twin of the Redis lock: SET NX, compare-expire, compare-delete."""
+class MemoryLock:
+    """In-memory twin of the Redis lock: SET NX plus compare-and-act renew/release."""
 
     def __init__(self):
         self.state = {}
+        self.ttl = {}
 
-    def acquire(self, key, owner):
+    def acquire(self, key, owner, ttl):
         if key in self.state:
             return False
         self.state[key] = owner
+        self.ttl[key] = ttl
         return True
 
-    def renew(self, key, owner):
-        return self.state.get(key) == owner
-
-    def holder(self, key):
-        return self.state.get(key)
+    def renew(self, key, owner, ttl):
+        if self.state.get(key) != owner:
+            return False
+        self.ttl[key] = ttl
+        return True
 
     def release(self, key, owner):
         if self.state.get(key) != owner:
             return False
         del self.state[key]
+        self.ttl.pop(key, None)
         return True
 
-
-def take_lock(lock, key, owner):
-    """None when the owner holds it, else the foreign holder."""
-    for _ in range(3):
-        if lock.acquire(key, owner):
-            return None
-        cur = lock.holder(key)
-        if cur is None:
-            continue
-        if cur == owner and lock.renew(key, owner):
-            return None
-        return cur or "unknown"
-    return lock.holder(key) or "unknown"
+    def holder(self, key):
+        return self.state.get(key)
 
 
-def run_import(rows, target, log, checkpoint, block=10, interrupt_after=0):
-    """Replay rows in chunks; each chunk commits its rows and the checkpoint."""
-    counts = {"created": 0, "updated": 0, "skipped": 0}
-    blocks = 0
-    for start, end in plan_chunks(len(rows), checkpoint, block):
+class BlockFailure(Exception):
+    """Raised by the fake store to model a chunk that cannot be committed."""
+
+
+class MemoryStore:
+    """In-memory business table plus change log, committed one block at a time."""
+
+    def __init__(self, fail_at_start=0):
+        self.rows = {}
+        self.log = []
+        self.progress = {}
+        self.block_ends = []
+        self.fail_at_start = fail_at_start
+
+    def seed(self, payloads):
+        for payload in payloads:
+            self.rows[payload["natural_key"]] = dict(payload)
+
+    def commit_block(self, payloads, start, end, skip_error_rows=True):
+        if self.fail_at_start and start == self.fail_at_start:
+            raise BlockFailure("storage rejected the block starting at row " + str(start))
+        staged_rows = {}
+        staged_log = []
+        created = updated = skipped = 0
+        logged_rows = {entry["row_no"] for entry in self.log}
         for row_no in range(start, end + 1):
-            row = rows[row_no - 1]
-            if is_skippable(row["status"], True):
-                counts["skipped"] += 1
+            payload = payloads[row_no - 1]
+            if is_skippable(payload["status"], skip_error_rows):
+                skipped += 1
                 continue
-            key = row["natural_key"]
-            if any(entry["row_no"] == row_no for entry in log):
+            if payload["status"] == "error":
+                raise BlockFailure("blocking error row " + str(row_no))
+            if row_no in logged_rows:
                 continue
-            op = "update" if key in target else "insert"
-            counts["created" if op == "insert" else "updated"] += 1
-            target[key] = dict(row)
-            log.append({"op": op, "seq": len(log) + 1, "row_no": row_no})
-        checkpoint = next_checkpoint(checkpoint, end)
-        blocks += 1
-        if interrupt_after and blocks == interrupt_after:
-            return dict(counts, checkpoint=checkpoint, interrupted=True)
-    return dict(counts, checkpoint=checkpoint, interrupted=False)
+            key = payload["natural_key"]
+            op = "update" if (key in self.rows or key in staged_rows) else "insert"
+            staged_rows[key] = dict(payload)
+            staged_log.append({"row_no": row_no, "op": op, "seq": len(self.log) + len(staged_log) + 1})
+            if op == "insert":
+                created += 1
+            else:
+                updated += 1
+        # The block becomes visible only after every row of it succeeded.
+        self.rows.update(staged_rows)
+        self.log.extend(staged_log)
+        self.block_ends.append(end)
+        return created, updated, skipped
 
 
-def rows_of(n, prefix="NK"):
-    return [{"row_no": i, "natural_key": prefix + "-" + str(i), "status": "ok"}
-            for i in range(1, n + 1)]
+def payloads_of(count, prefix="NK", error_rows=()):
+    return [
+        {
+            "row_no": row_no,
+            "natural_key": prefix + "-" + str(row_no),
+            "status": "error" if row_no in error_rows else "ok",
+        }
+        for row_no in range(1, count + 1)
+    ]
+
+
+def progress_writer(store, total):
+    def on_progress(end):
+        store.progress = {
+            "processed": end,
+            "total": total,
+            "percent": round(end * 100.0 / total, 2) if total else 100.0,
+        }
+
+    return on_progress
 
 
 def main():
-    print("Offline import executor demo (standard library only)")
-    print("== AC1 chunked commit, interruption and resume ==")
-    rows, log = rows_of(35), []
-    target = {"NK-" + str(i): {"natural_key": "NK-" + str(i)} for i in range(1, 6)}
-    first = run_import(rows, target, log, 0, 10, 3)
-    print("interrupted after block 3: checkpoint = %d, rows = %d" % (first["checkpoint"], len(target)))
-    second = run_import(rows, target, log, first["checkpoint"], 10)
-    print("resumed from checkpoint %d: final checkpoint = %d, rows = %d, keys = %d" % (first["checkpoint"], second["checkpoint"], len(target), len(set(target))))
-    assert first["interrupted"] and first["checkpoint"] == 30 and len(target) == 35 == len(set(target))
-    print("OK no duplicated rows after the interruption")
-    print("== AC2 per-source lock ==")
-    lock, key = SourceLock(), "org-demo:member_space"
-    print("batch A takes the lock:", take_lock(lock, key, "batch-A") is None)
-    print("batch B sees foreign holder:", take_lock(lock, key, "batch-B"))
-    print("renew/release by a foreign owner refused:", lock.renew(key, "batch-B") is False and lock.release(key, "batch-B") is False)
-    lock.release(key, "batch-A")
-    print("after release the holder is:", lock.holder(key))
-    print("batch B takes the lock:", take_lock(lock, key, "batch-B") is None)
-    assert lock.holder(key) == "batch-B"
-    print("OK lock is exclusive and cannot be extended by others")
-    print("== AC3 blocking error rows ==")
-    rows = rows_of(7, "NK-E")
-    rows[2]["status"] = rows[5]["status"] = "error"
-    error_count, error_numbers = classify_error_rows(rows)
-    print("error rows found: %d at row numbers %s" % (error_count, error_numbers))
+    print("Offline executor self-test: engine.drive_import over in-memory store and lock")
+
+    # Scenario 1: a normal run of 35 rows in blocks of 10, rows 1-5 already exist.
+    payloads = payloads_of(35)
+    store = MemoryStore()
+    store.seed(payloads[:5])
+    lock = MemoryLock()
+    assert lock.acquire(KEY, "batch-A", LOCK_TTL_SECONDS)
+    normal = drive_import(
+        plan_chunks(35, 0, 10),
+        lambda start, end: store.commit_block(payloads, start, end),
+        checkpoint=0,
+        on_progress=progress_writer(store, 35),
+        on_renew=lambda: lock.renew(KEY, "batch-A", LOCK_TTL_SECONDS),
+    )
+    assert normal["checkpoint"] == 35 and normal["blocks_committed"] == 4
+    assert (normal["created"], normal["updated"], normal["skipped"]) == (30, 5, 0)
+    print("scenario 1 normal: blocks=%d checkpoint=%d created=%d updated=%d skipped=%d"
+          % (normal["blocks_committed"], normal["checkpoint"], normal["created"],
+             normal["updated"], normal["skipped"]))
+
+    # Scenario 2: the process disappears right after block 3 commits.
+    payloads = payloads_of(35)
+    store = MemoryStore()
+    store.seed(payloads[:5])
+    crashed = None
     try:
-        raise BlockingErrors(error_count)
-    except BlockingErrors as exc:
-        print("skip_error_rows=false rejected with HAS_BLOCKING_ERRORS, error_rows =", exc.error_rows)
-    target2, log2 = {}, []
-    outcome = run_import(rows, target2, log2, 0, 10)
-    print("skip_error_rows=true writes %d rows and skips %d" % (len(target2), outcome["skipped"]))
-    assert len(target2) == 5 and outcome["skipped"] == 2
-    print("OK error rows block the import unless skipped")
-    print("== AC4 change log ==")
-    created = sum(1 for e in log if e["op"] == "insert")
-    updated = sum(1 for e in log if e["op"] == "update")
-    seqs = [e["seq"] for e in log]
-    print("change log rows = %d, created = %d, updated = %d" % (len(log), created, updated))
-    print("seq strictly increasing:", seqs == sorted(seqs) and len(set(seqs)) == len(seqs))
-    assert len(log) == created + updated == 35
-    print("OK change log count equals created + updated")
-    print("SUMMARY: chunked commit resumed without duplicates; source lock exclusive; blocking errors rejected; change log count equals created + updated")
+        drive_import(
+            plan_chunks(35, 0, 10),
+            lambda start, end: store.commit_block(payloads, start, end),
+            checkpoint=0,
+            crash_after_blocks=3,
+            on_progress=progress_writer(store, 35),
+            on_renew=lambda: lock.renew(KEY, "batch-A", LOCK_TTL_SECONDS),
+        )
+    except ProcessCrash as exc:
+        crashed = str(exc)
+    assert crashed is not None and store.progress["processed"] == 30 and len(store.rows) == 30
+    print("scenario 2 crash after block 3: checkpoint=%d rows=%d progress=%d/%d"
+          % (store.progress["processed"], len(store.rows), store.progress["processed"], store.progress["total"]))
+
+    resumed = drive_import(
+        plan_chunks(35, store.progress["processed"], 10),
+        lambda start, end: store.commit_block(payloads, start, end),
+        checkpoint=store.progress["processed"],
+        on_progress=progress_writer(store, 35),
+        on_renew=lambda: lock.renew(KEY, "batch-A", LOCK_TTL_SECONDS),
+    )
+    created_total = sum(1 for entry in store.log if entry["op"] == "insert")
+    updated_total = sum(1 for entry in store.log if entry["op"] == "update")
+    assert resumed["checkpoint"] == 35 and len(store.rows) == 35 == len(set(store.rows))
+    assert (created_total, updated_total) == (30, 5)
+    print("scenario 2 resume: final_checkpoint=%d rows=%d keys=%d created=%d updated=%d"
+          % (resumed["checkpoint"], len(store.rows), len(set(store.rows)), created_total, updated_total))
+
+    # Scenario 3: replay a block that was already committed (rewound checkpoint).
+    before_rows, before_log = len(store.rows), len(store.log)
+    replay = drive_import(
+        plan_chunks(35, 10, 10),
+        lambda start, end: store.commit_block(payloads, start, end),
+        checkpoint=10,
+        on_progress=progress_writer(store, 35),
+        on_renew=lambda: lock.renew(KEY, "batch-A", LOCK_TTL_SECONDS),
+    )
+    assert replay["created"] == 0 and replay["updated"] == 0
+    assert len(store.rows) == before_rows and len(store.log) == before_log
+    print("scenario 3 replay from checkpoint 10: rows=%d keys=%d delta_created=%d delta_updated=%d"
+          % (len(store.rows), len(set(store.rows)), replay["created"], replay["updated"]))
+
+    # Scenario 4: block 4 fails; later blocks must not run and the lock is released.
+    payloads = payloads_of(45)
+    store = MemoryStore(fail_at_start=31)
+    lock = MemoryLock()
+    assert lock.acquire(KEY, "batch-B", LOCK_TTL_SECONDS)
+    foreign_renew = lock.renew(KEY, "batch-C", LOCK_TTL_SECONDS)
+    foreign_release = lock.release(KEY, "batch-C")
+    failed = drive_import(
+        plan_chunks(45, 0, 10),
+        lambda start, end: store.commit_block(payloads, start, end),
+        checkpoint=0,
+        on_progress=progress_writer(store, 45),
+        on_renew=lambda: lock.renew(KEY, "batch-B", LOCK_TTL_SECONDS),
+    )
+    assert failed["status"] == STATUS_PARTIALLY_FAILED
+    assert failed["failure_block"]["block_start"] == 31 and failed["failure_block"]["block_end"] == 40
+    assert failed["blocks_committed"] == 3 and store.block_ends == [10, 20, 30]
+    released = lock.release(KEY, "batch-B")
+    assert released and lock.holder(KEY) is None
+    print("scenario 4 failure at block 4: status=%s blocks=%d failed_block=%d-%d rows=%d"
+          % (failed["status"], failed["blocks_committed"], failed["failure_block"]["block_start"],
+             failed["failure_block"]["block_end"], len(store.rows)))
+    print("scenario 4 lock: foreign_renew=%s foreign_release=%s released=%s holder_after=%s"
+          % (foreign_renew, foreign_release, released, lock.holder(KEY)))
+
+    print("ALL SCENARIOS OK")
     return 0
 
 

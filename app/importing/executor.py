@@ -20,12 +20,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func, literal_column, select, update as sa_update
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.importing.fingerprint import compute_fingerprint, compute_rows_digest
+from app.importing.engine import ProcessCrash as ProcessCrash, drive_import
 from app.importing.lock import acquire, holder, release, renew, ttl as lock_ttl
 from app.importing.policy import (
     classify_error_rows,
@@ -77,15 +78,6 @@ class ImportLocked(Exception):
         self.current_holder = current_holder
         self.remaining_ttl = remaining_ttl
         super().__init__("another batch is committing for this source")
-
-
-class ProcessCrash(Exception):
-    """Simulates the process being killed right after a chunk commit.
-
-    It is a normal exception so the surrounding session scope rolls back
-    cleanly, but it is deliberately re-raised before any chunk-failure
-    bookkeeping happens, which is what makes it a faithful crash model.
-    """
 
 
 @dataclass
@@ -386,69 +378,64 @@ def run_import(
     settings: Settings,
     crash_after_blocks: int = 0,
 ) -> ImportOutcome:
-    """Replay the batch in chunks, resuming from the stored checkpoint."""
+    """Replay the batch in chunks, resuming from the stored checkpoint.
+
+    The ordering itself lives in app.importing.engine.drive_import, so the
+    offline self-test drives the same loop against an in-memory store.
+    """
 
     rows = fetch_source_rows(session, batch.id)
     total = len(rows)
     by_no = {row.row_no: row for row in rows}
     checkpoint = min(batch.last_committed_row_no or 0, total)
     spans = plan_chunks(total, checkpoint, settings.chunk_size)
-    failure_blocks: List[Dict[str, Any]] = []
-    blocks_committed = 0
-    created_count = 0
-    updated_count = 0
-    skipped_rows = 0
-    block = BlockResult(block_start=checkpoint, block_end=checkpoint)
-    try:
-        for start, end in spans:
-            block = BlockResult(block_start=start, block_end=end)
-            commit_chunk(
-                session, batch, [by_no[n] for n in range(start, end + 1)],
-                skip_error_rows, settings, block,
-            )
-            checkpoint = next_checkpoint(checkpoint, end)
-            blocks_committed += 1
-            created_count += block.created
-            updated_count += block.updated
-            skipped_rows += block.skipped
-            write_progress(redis_client, str(batch.id), end, total)
-            renew(redis_client, batch.org_id, batch.source_type, str(batch.id), settings.lock_ttl_seconds)
-            if crash_after_blocks and blocks_committed == crash_after_blocks:
-                raise ProcessCrash(
-                    "simulated process interruption after block "
-                    + str(blocks_committed)
-                    + " (rows "
-                    + str(block.block_start)
-                    + "-"
-                    + str(block.block_end)
-                    + ")"
-                )
-    except ProcessCrash:
-        raise
-    except Exception as exc:
-        failure_blocks.append(
-            {
-                "block_start": block.block_start,
-                "block_end": block.block_end,
-                "error_type": type(exc).__name__,
-                "message": str(exc)[: settings.max_failure_message_len],
-            }
+
+    def commit_block(start: int, end: int):
+        block = BlockResult(block_start=start, block_end=end)
+        commit_chunk(
+            session,
+            batch,
+            [by_no[n] for n in range(start, end + 1)],
+            skip_error_rows,
+            settings,
+            block,
         )
+        return block.created, block.updated, block.skipped
+
+    result = drive_import(
+        spans,
+        commit_block,
+        checkpoint=checkpoint,
+        crash_after_blocks=crash_after_blocks,
+        on_progress=lambda end: write_progress(redis_client, str(batch.id), end, total),
+        on_renew=lambda: renew(
+            redis_client,
+            batch.org_id,
+            batch.source_type,
+            str(batch.id),
+            settings.lock_ttl_seconds,
+        ),
+    )
+
+    if result["status"] == STATUS_PARTIALLY_FAILED:
+        failure_blocks = [dict(result["failure_block"])]
+        failure_blocks[0]["message"] = failure_blocks[0]["message"][: settings.max_failure_message_len]
         finalise(session, batch, settings, STATUS_PARTIALLY_FAILED, failure_blocks)
         release(redis_client, batch.org_id, batch.source_type, str(batch.id))
         return ImportOutcome(
             batch_id=str(batch.id),
             status=STATUS_PARTIALLY_FAILED,
             total_rows=total,
-            processed_rows=checkpoint,
-            created_count=created_count,
-            updated_count=updated_count,
-            skipped_rows=skipped_rows,
-            blocks_committed=blocks_committed,
+            processed_rows=result["checkpoint"],
+            created_count=result["created"],
+            updated_count=result["updated"],
+            skipped_rows=result["skipped"],
+            blocks_committed=result["blocks_committed"],
             checkpoint=batch.last_committed_row_no or 0,
             failure_blocks=failure_blocks,
             progress=read_progress(redis_client, str(batch.id)),
         )
+
     finalise(session, batch, settings, STATUS_COMMITTED, [])
     release(redis_client, batch.org_id, batch.source_type, str(batch.id))
     return ImportOutcome(
@@ -456,10 +443,10 @@ def run_import(
         status=STATUS_COMMITTED,
         total_rows=total,
         processed_rows=total,
-        created_count=created_count,
-        updated_count=updated_count,
-        skipped_rows=skipped_rows,
-        blocks_committed=blocks_committed,
+        created_count=result["created"],
+        updated_count=result["updated"],
+        skipped_rows=result["skipped"],
+        blocks_committed=result["blocks_committed"],
         checkpoint=batch.last_committed_row_no or 0,
         failure_blocks=[],
         progress=read_progress(redis_client, str(batch.id)),

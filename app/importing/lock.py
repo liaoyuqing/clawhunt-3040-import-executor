@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from typing import Optional
 
-import redis
-
 LOCK_PREFIX = "import:lock:"
 
 _RENEW_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], ARGV[2]) end return 0"

@@ -53,7 +53,15 @@ def db(settings):
 
 
 @pytest.fixture(autouse=True)
-def clean_tables(db, settings):
+def clean_tables(request):
+    # Tests marked "offline" run against in-memory structures only; they must
+    # not open a database connection, so the marker short-circuits before the
+    # db fixture is even requested.
+    if request.node.get_closest_marker("offline") is not None:
+        yield
+        return
+    db = request.getfixturevalue("db")
+    settings = request.getfixturevalue("settings")
     with db.engine.begin() as conn:
         for table in TABLES:
             conn.execute(text("TRUNCATE TABLE " + settings.schema + "." + table + " RESTART IDENTITY CASCADE"))

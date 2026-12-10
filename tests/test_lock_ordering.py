@@ -16,7 +16,7 @@ from app.importing.executor import (
     acquire_source_lock,
     prepare_commit,
 )
-from app.importing.lock import acquire, holder, release, renew, ttl
+from app.importing.lock import holder, release, renew, ttl
 
 from tests.conftest import member_payload
 
